@@ -1,0 +1,19 @@
+[project]
+name = "solarops-triage-copilot"
+version = "0.1.0"
+description = "Automated solar asset fault triage & compliance copilot: tabular ML + agentic RAG."
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-ra"
+filterwarnings = [
+    "ignore::DeprecationWarning",
+    "ignore::FutureWarning",
+    "ignore::UserWarning",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
