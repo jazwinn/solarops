@@ -77,6 +77,12 @@ class Settings(BaseSettings):
     # "flag": annotate unsupported numeric thresholds; "strip": drop the statement.
     grounding_mode: Literal["flag", "strip"] = "flag"
 
+    # --- Evaluation ------------------------------------------------------
+    # LLM-as-judge for faithfulness. Defaults to LLM_MODEL; a different (ideally
+    # stronger) model avoids a model grading its own output.
+    eval_judge_model: str | None = None
+    eval_concurrency: int = 2  # free embedding endpoints rate-limit aggressively
+
     # --- Runtime ---------------------------------------------------------
     log_level: str = "INFO"
 

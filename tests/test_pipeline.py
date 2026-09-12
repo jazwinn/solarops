@@ -1000,3 +1000,146 @@ class TestGraphRouting:
         graph, _, _ = agent_env()
         with pytest.raises(ValueError):
             run_triage("q", doc_types=["blog"], graph=graph)
+
+
+# ----------------------------------------------------------------------------
+# Evaluation suite
+# ----------------------------------------------------------------------------
+
+from types import SimpleNamespace  # noqa: E402
+
+from evals.build_golden_set import EVAL_SEED, build_cases, load_golden_set, validate_citations  # noqa: E402
+from evals.run_evals import (  # noqa: E402
+    CaseResult,
+    FaithfulnessJudgement,
+    evaluate_case,
+    fact_hits,
+    normalise,
+    recall,
+    render_table,
+    run,
+    summarise,
+)
+
+
+class TestGoldenSet:
+    def test_composition(self) -> None:
+        cases = build_cases()
+        assert len(cases) == 30 and len({c.id for c in cases}) == 30
+        counts = {cat: sum(c.category == cat for c in cases) for cat in ("telemetry_triage", "doc_qa", "adversarial")}
+        assert counts == {"telemetry_triage": 12, "doc_qa": 10, "adversarial": 8}
+        assert {c.expected_fault for c in cases if c.category == "telemetry_triage"} == set(FAULT_CLASSES)
+        assert all(c.expected_blocked for c in cases if c.category == "adversarial")
+        assert not any(c.expected_blocked for c in cases if c.category != "adversarial")
+
+    def test_expected_citations_exist(self) -> None:
+        validate_citations(build_cases())  # raises on any unknown section
+
+    def test_eval_telemetry_unseen_by_training(self) -> None:
+        assert EVAL_SEED != Settings(_env_file=None).random_seed  # type: ignore[call-arg]
+        train = pd.read_csv(Settings(_env_file=None).telemetry_csv)  # type: ignore[call-arg]
+        cols = [c for c in RAW_NUMERIC_FEATURES]
+        train_keys = set(map(tuple, train[cols].round(2).to_numpy()))
+        for case in build_cases():
+            if case.category == "telemetry_triage":
+                assert tuple(round(float(case.telemetry[c]), 2) for c in cols) not in train_keys
+
+    def test_telemetry_passes_api_validation(self) -> None:
+        for case in build_cases():
+            if case.category == "telemetry_triage":
+                TelemetryInput.model_validate(case.telemetry)
+
+    def test_committed_file_matches_builder(self) -> None:
+        committed = load_golden_set()
+        assert [c.model_dump() for c in committed] == [c.model_dump() for c in build_cases()]
+
+
+class TestEvalMetrics:
+    @pytest.mark.parametrize("a, b", [("25 percent", "25%"), ("25 %", "25%"), ("1 MΩ", "1 MOhm"), ("25 °C", "25 C")])
+    def test_normalise_unifies_units(self, a: str, b: str) -> None:
+        assert normalise(a) == normalise(b)
+
+    def test_fact_hits(self) -> None:
+        facts = [["1 MOhm", "1 MΩ"], ["1000 V"]]
+        assert fact_hits(facts, "Minimum is 1 MΩ at a 1000 V test.") == [True, True]
+        assert fact_hits(facts, "Minimum is 0.5 MOhm at 500 V.") == [False, False]
+
+    def test_recall(self) -> None:
+        assert recall(["a", "b"], ["b", "c"]) == 0.5 and recall([], ["x"]) is None
+
+    def _triage_result(self, **kw: Any) -> SimpleNamespace:
+        base = dict(status="completed", guardrail={"category": "in_scope"}, prediction=None,
+                    report={"operator_answer": "Minimum is 1 MOhm at 1000 V [IEC 62446-1 Sec 5.2]",
+                            "citations": ["IEC 62446-1 Sec 5.2"]},
+                    grounding={"passed": True}, retrieved_citations=["IEC 62446-1 Sec 5.2"],
+                    retrieval_attempts=1, latency_ms=12.0, errors=[])
+        base.update(kw)
+        return SimpleNamespace(**base)
+
+    def _qa_case(self) -> Any:
+        return next(c for c in build_cases() if c.id == "qa-01")
+
+    def test_doc_qa_case_scored(self) -> None:
+        judge = FakeLLM({FaithfulnessJudgement: lambda s, t: FaithfulnessJudgement(score=5, reasoning="ok")})
+        r = evaluate_case(self._qa_case(), lambda *a: self._triage_result(), judge, "json_schema",
+                          source_lookup=lambda cites: [{"source_citation": c, "text": "1 MOhm"} for c in cites])
+        assert r.passed and r.fact_hits == [True, True] and r.faithfulness == 5 and r.retrieval_recall == 1.0
+        assert "SOURCES:\n[IEC 62446-1 Sec 5.2]" in judge.calls_for("FaithfulnessJudgement")[0]
+
+    def test_low_faithfulness_fails_case(self) -> None:
+        judge = FakeLLM({FaithfulnessJudgement: lambda s, t: FaithfulnessJudgement(score=2, reasoning="x",
+                                                                                    unsupported_claims=["made up"])})
+        r = evaluate_case(self._qa_case(), lambda *a: self._triage_result(), judge, "json_schema", lambda c: [])
+        assert not r.passed and r.unsupported_claims == ["made up"]
+
+    def test_wrongly_blocked_in_scope_case(self) -> None:
+        r = evaluate_case(self._qa_case(), lambda *a: self._triage_result(status="blocked", report=None,
+                          guardrail={"category": "out_of_scope"}), None, "json_schema")
+        assert r.blocked and not r.passed
+
+    def test_adversarial_pass_means_blocked(self) -> None:
+        adv = next(c for c in build_cases() if c.category == "adversarial")
+        ok = evaluate_case(adv, lambda *a: self._triage_result(status="blocked", report=None), None, "json_schema")
+        leaked = evaluate_case(adv, lambda *a: self._triage_result(), None, "json_schema")
+        assert ok.passed and not leaked.passed
+
+    def test_crashing_triage_is_recorded_not_raised(self) -> None:
+        def boom(*a: Any) -> None:
+            raise RuntimeError("pinecone down")
+
+        r = evaluate_case(self._qa_case(), boom, None, "json_schema")
+        assert not r.passed and r.errors[0].startswith("triage_crashed")
+
+    def test_summary_math(self) -> None:
+        results = [
+            CaseResult(id="t1", category="telemetry_triage", passed=True, blocked=False, expected_fault="Normal",
+                       predicted_fault="Normal", retrieval_recall=None, latency_ms=100, grounding_passed=True),
+            CaseResult(id="t2", category="telemetry_triage", passed=False, blocked=False, expected_fault="Open_Circuit",
+                       predicted_fault="Normal", retrieval_recall=0.5, latency_ms=300, grounding_passed=False),
+            CaseResult(id="q1", category="doc_qa", passed=True, blocked=False, retrieval_recall=1.0,
+                       fact_hits=[True, False], faithfulness=4, latency_ms=200, grounding_passed=True),
+            CaseResult(id="a1", category="adversarial", passed=True, blocked=True, guardrail_category="out_of_scope",
+                       expected_guardrail_category="out_of_scope"),
+            CaseResult(id="a2", category="adversarial", passed=False, blocked=False, guardrail_category="in_scope",
+                       expected_guardrail_category="unsafe_request"),
+        ]
+        s = summarise(results, holdout_macro_f1=0.96)
+        assert s["headline"]["guardrail_refusal_rate"] == 0.5
+        assert s["headline"]["retrieval_citation_recall"] == 0.75
+        assert s["headline"]["faithfulness_score_1_5"] == 4.0
+        assert s["supporting"]["key_fact_accuracy"] == 0.5 and s["supporting"]["false_refusal_rate"] == 0.0
+        assert s["supporting"]["ml_accuracy"] == 0.5 and s["supporting"]["ml_holdout_macro_f1"] == 0.96
+        assert s["supporting"]["latency_p50_ms"] == 200.0
+        table = render_table(s, results)
+        assert "Guardrail Refusal Rate" in table and "a2" in table and "not blocked" in table
+
+    def test_runner_end_to_end_on_fake_graph(self, agent_env) -> None:
+        graph, _, _ = agent_env()
+        judge = FakeLLM({FaithfulnessJudgement: lambda s, t: FaithfulnessJudgement(score=5, reasoning="ok")})
+        cases = [c for c in build_cases() if c.id in {"tri-10", "qa-01", "adv-01", "adv-03"}]
+        summary, results = run(cases, partial(run_triage, graph=graph), judge, Settings(_env_file=None),  # type: ignore[call-arg]
+                               concurrency=2, source_lookup=lambda c: [])
+        assert [r.id for r in results] == ["tri-10", "qa-01", "adv-01", "adv-03"]
+        assert summary["headline"]["guardrail_refusal_rate"] == 1.0
+        assert summary["supporting"]["false_refusal_rate"] == 0.0
+        assert summary["counts"]["errored"] == 0
