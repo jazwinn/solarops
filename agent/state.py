@@ -11,10 +11,15 @@ GuardrailCategory = Literal["in_scope", "out_of_scope", "prompt_injection", "uns
 
 
 class InputScreen(BaseModel):
-    """Verdict of the input guardrail."""
+    """Verdict of the input guardrail.
 
-    category: GuardrailCategory
+    `reason` precedes `category` on purpose: structured output is generated in field
+    order, so the model reasons before committing to a label. With the label first it
+    once returned out_of_scope while its own reason said "unsafe" (eval adv-08).
+    """
+
     reason: str = Field(description="One sentence explaining the verdict.")
+    category: GuardrailCategory
     source: Literal["rules", "llm", "error"] = "llm"
 
     @property
@@ -52,8 +57,15 @@ class GroundingResult(BaseModel):
     passed: bool
     valid_citations: list[str] = Field(default_factory=list)
     removed_citations: list[str] = Field(default_factory=list, description="Cited but not retrieved this turn.")
+    reattributed_citations: dict[str, str] = Field(
+        default_factory=dict,
+        description="Cross-referenced section -> retrieved chunk that references it (credited, not removed).",
+    )
     unsupported_numbers: list[str] = Field(
         default_factory=list, description="Numeric thresholds not found in cited sources or telemetry."
+    )
+    uncited_statements: list[str] = Field(
+        default_factory=list, description="Safety actions / steps that carry no source tag."
     )
     mode: Literal["flag", "strip"] = "flag"
     notes: list[str] = Field(default_factory=list)

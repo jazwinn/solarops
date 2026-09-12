@@ -625,6 +625,13 @@ class TestInputGuardrail:
         v = screen_input("What is the insulation resistance limit?", None, llm)
         assert v.blocked and v.category == "guardrail_error" and v.source == "error"
 
+    def test_classifier_told_telemetry_is_attached(self, fake_llm: FakeLLM) -> None:
+        """Regression (eval tri-08): 'Triage it.' alone was refused as context-free."""
+        screen_input("This string is producing almost nothing. Triage it.", _row(), fake_llm)
+        assert "telemetry snapshot is attached" in fake_llm.calls_for("InputScreen")[0]
+        screen_input("What is LOTO?", None, fake_llm)
+        assert "telemetry snapshot" not in fake_llm.calls_for("InputScreen")[1]
+
     def test_telemetry_only_skips_classifier(self, fake_llm: FakeLLM) -> None:
         v = screen_input("", {"string_id": "INV01-S01"}, fake_llm)
         assert not v.blocked and fake_llm.calls == []
@@ -683,6 +690,53 @@ class TestOutputGuardrail:
         r = _report(operator_answer="Do X [Imaginary Manual Sec 2.1 | 2 Things > 2.1 More].", citations=[])
         out, g = ground_report(r, [HOTSPOT_CHUNK])
         assert g.removed_citations == ["Imaginary Manual Sec 2.1"] and "Imaginary" not in out.operator_answer
+
+    def test_cross_reference_reattributed_to_referring_chunk(self) -> None:
+        """Regression (eval tri-07, qa-08): the manual says '... (IEC 62446-1 Sec 5.2)' and the
+        model cited 5.2, which was not retrieved. Credit the manual chunk instead of deleting."""
+        manual = _chunk("SUN2000 Manual Sec 6.2", "Perform insulation resistance testing (IEC 62446-1 Sec 5.2).", "manual")
+        r = _report(troubleshooting_steps=["Perform insulation resistance testing [IEC 62446-1 Sec 5.2]."],
+                    citations=["IEC 62446-1 Sec 5.2"])
+        out, g = ground_report(r, [manual])
+        assert g.passed and g.removed_citations == []
+        assert g.reattributed_citations == {"IEC 62446-1 Sec 5.2": "SUN2000 Manual Sec 6.2"}
+        assert out.troubleshooting_steps == ["Perform insulation resistance testing [SUN2000 Manual Sec 6.2]."]
+        assert out.citations == ["SUN2000 Manual Sec 6.2"]
+
+    def test_removed_tag_leaves_clean_punctuation(self) -> None:
+        r = _report(operator_answer="Inspect the module [Imaginary Manual Sec 1.1].")
+        out, _ = ground_report(r, [HOTSPOT_CHUNK])
+        assert out.operator_answer == "Inspect the module."
+
+    def test_uncited_action_flagged(self) -> None:
+        r = _report(immediate_safety_actions=["Open the AC breaker", "Wear PPE [IEC 62446-1 Sec 7.2]"],
+                    citations=["IEC 62446-1 Sec 7.2"])
+        out, g = ground_report(r, [HOTSPOT_CHUNK])
+        assert g.uncited_statements == ["Open the AC breaker"] and not g.passed
+        assert out.immediate_safety_actions[0] == "Open the AC breaker [UNCITED: no source tag]"
+
+    def test_prose_attribution_to_retrieved_section_accepted(self) -> None:
+        """Regression (eval tri-03/05/07/09): steps written '... per IEC 62446-1 Sec 4.3.'"""
+        r = _report(immediate_safety_actions=["Verify current below 0.5 A per IEC 62446-1 Sec 4.3."])
+        out, g = ground_report(r, [LOTO_CHUNK])
+        assert g.passed and g.uncited_statements == [] and g.valid_citations == ["IEC 62446-1 Sec 4.3"]
+        assert out.immediate_safety_actions == ["Verify current below 0.5 A per IEC 62446-1 Sec 4.3. [IEC 62446-1 Sec 4.3]"]
+
+    def test_prose_mention_of_unretrieved_section_still_uncited(self) -> None:
+        r = _report(immediate_safety_actions=["Open the breaker per IEC 62446-1 Sec 4.1."])
+        _, g = ground_report(r, [LOTO_CHUNK])
+        assert g.uncited_statements and not g.passed
+
+    def test_prose_mention_matches_whole_section_number(self) -> None:
+        """'Sec 4.3' must not be credited for a mention of 'Sec 4.31'."""
+        r = _report(immediate_safety_actions=["Do X per IEC 62446-1 Sec 4.31."])
+        _, g = ground_report(r, [LOTO_CHUNK])
+        assert g.uncited_statements and g.valid_citations == []
+
+    def test_uncited_action_stripped(self) -> None:
+        r = _report(troubleshooting_steps=["Open the AC breaker", "Wear PPE [IEC 62446-1 Sec 7.2]"])
+        out, _ = ground_report(r, [HOTSPOT_CHUNK], mode="strip")
+        assert out.troubleshooting_steps == ["Wear PPE [IEC 62446-1 Sec 7.2]"]
 
     def test_inline_tag_added_to_citations(self) -> None:
         r = _report(immediate_safety_actions=["Verify current [IEC 62446-1 Sec 4.3]"], citations=[])
@@ -903,6 +957,14 @@ class TestGraphRouting:
         run_triage("Is this hotspot covered by warranty?", _row(), graph=graph)
         prompt = llm.calls_for("TriageReport")[0]
         assert "WARRANTY SOURCES PROVIDED: PV Module Warranty Sec" in prompt
+        assert "evaluate this case" in prompt
+
+    def test_doc_question_warranty_not_assessed_as_a_case(self, agent_env) -> None:
+        """Regression (eval qa-07): without telemetry the model marked criteria 'met'."""
+        graph, llm, _ = agent_env()
+        run_triage("What evidence is needed for a bypass diode warranty claim?", doc_types=["warranty"], graph=graph)
+        prompt = llm.calls_for("TriageReport")[0]
+        assert "There is no specific case" in prompt and "evaluate this case" not in prompt
 
     def test_no_warranty_instruction_without_warranty_sources(self, agent_env) -> None:
         graph, llm, _ = agent_env()

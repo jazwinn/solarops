@@ -152,17 +152,24 @@ def _strip_context_header(text: str) -> str:
     return rest if first.startswith("[") and " | " in first else text
 
 
-def _warranty_instruction(chunks: list[dict[str, Any]]) -> str:
+def _warranty_instruction(chunks: list[dict[str, Any]], has_case: bool) -> str:
     """Name the warranty sources explicitly: with several sources in context the model
-    otherwise sometimes defaults to 'Not assessed' even when warranty terms are present."""
+    otherwise sometimes defaults to 'Not assessed' even when warranty terms are present.
+
+    Only a real case (telemetry) can be assessed criterion by criterion. For a pure
+    documentation question, asking for that made the model mark criteria "met" for a
+    case that does not exist (eval qa-07).
+    """
     cites = list(dict.fromkeys(c["source_citation"] for c in chunks if c.get("doc_type") == "warranty"))
     if not cites:
         return ""
-    return (
-        f"WARRANTY SOURCES PROVIDED: {', '.join(cites)}. warranty_assessment MUST evaluate the case "
-        "against their eligibility criteria and exclusions, stating which criteria are met, unmet or "
-        "still unverified.\n\n"
-    )
+    if has_case:
+        task = ("warranty_assessment MUST evaluate this case against their eligibility criteria and "
+                "exclusions, stating which criteria the telemetry supports, contradicts or leaves unverified.")
+    else:
+        task = ("There is no specific case: warranty_assessment must summarise the applicable terms and "
+                "what a claimant must show, without stating that any criterion is met.")
+    return f"WARRANTY SOURCES PROVIDED: {', '.join(cites)}. {task}\n\n"
 
 
 def _format_sources(chunks: list[dict[str, Any]]) -> str:
@@ -335,7 +342,7 @@ def build_graph(deps: AgentDeps) -> Any:
             f"OPERATOR QUESTION: {state.get('query') or '(none: telemetry-only triage)'}\n\n"
             f"TELEMETRY: {json.dumps(telemetry) if telemetry else '(none)'}\n\n"
             f"ML DIAGNOSIS:\n{_prediction_context(prediction)}\n\n"
-            f"{_warranty_instruction(relevant)}"
+            f"{_warranty_instruction(relevant, has_case=bool(telemetry))}"
             f"SOURCES:\n{_format_sources(relevant)}"
         )
         errors: list[str] = []
