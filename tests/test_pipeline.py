@@ -1,8 +1,9 @@
 """Unit + integration tests.
 
 Coverage: seed data physics, reference docs, feature engineering,
-training/MLflow logging and SHAP explanation shapes. Every test runs
-offline against temp directories.
+training/MLflow logging, SHAP explanation shapes, document chunking, Pinecone
+ingestion and retrieval. Every test runs offline against temp directories;
+Pinecone and embeddings are replaced by the behavioural fakes in conftest.py.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from typing import Any
 
 import mlflow
 import numpy as np
@@ -284,3 +286,270 @@ def test_normalise_shap_layouts(layout: str) -> None:
         "n_k_f": np.transpose(ref, (0, 2, 1)),
     }[layout]
     np.testing.assert_allclose(_normalise_shap(raw, n, f, k), ref)
+
+
+# ----------------------------------------------------------------------------
+# Phase 3: chunker
+# ----------------------------------------------------------------------------
+
+from rag_pipeline import clients as rag_clients  # noqa: E402
+from rag_pipeline.chunker import (  # noqa: E402
+    Chunk,
+    chunk_directory,
+    chunk_markdown,
+    parse_front_matter,
+    pdf_text_to_markdown,
+)
+from rag_pipeline.ingest import ingest, upsert_chunks  # noqa: E402
+from rag_pipeline.retriever import build_filter, retrieve_docs  # noqa: E402
+from scripts.reference_docs import REFERENCE_DOCS  # noqa: E402
+from tests.conftest import FAKE_DIM, FakeEmbedder, FakeIndex, FakePineconeClient  # noqa: E402
+
+CITATION_RE = re.compile(r"^(IEC 62446-1|SUN2000 Manual|PV Module Warranty) Sec \d+(\.\d+)*$")
+
+
+def _source_tables(text: str) -> list[str]:
+    """Every contiguous run of '|' lines in a document = one table."""
+    return [m.group(0).strip() for m in re.finditer(r"(?:^\|.*\n?)+", text, flags=re.M)]
+
+
+@pytest.fixture(scope="module")
+def doc_chunks(tmp_path_factory: pytest.TempPathFactory) -> list[Chunk]:
+    docs = tmp_path_factory.mktemp("docs")
+    write_reference_docs(docs)
+    return chunk_directory(docs)
+
+
+class TestChunker:
+    def test_metadata_on_every_chunk(self, doc_chunks: list[Chunk]) -> None:
+        assert {c.metadata.doc_type for c in doc_chunks} == {"standard", "manual", "warranty"}
+        assert len({c.chunk_id for c in doc_chunks}) == len(doc_chunks), "chunk ids must be unique"
+        for c in doc_chunks:
+            m = c.metadata
+            assert m.doc_id and m.section_id and m.section_title and m.source_file.endswith(".md")
+            assert CITATION_RE.match(m.source_citation), m.source_citation
+            assert m.source_citation.endswith(f"Sec {m.section_id}")
+            assert c.text.startswith(f"[{m.source_citation} | ")
+            assert c.chunk_id.isascii()
+
+    def test_every_table_is_one_intact_chunk(self, doc_chunks: list[Chunk]) -> None:
+        tables = [t for text in REFERENCE_DOCS.values() for t in _source_tables(text)]
+        table_chunks = [c for c in doc_chunks if c.metadata.content_type == "table"]
+        assert len(table_chunks) == len(tables) == 14
+        for table in tables:
+            holders = [c for c in doc_chunks if table in c.text]
+            assert len(holders) == 1 and holders[0].metadata.content_type == "table"
+        for c in doc_chunks:
+            if c.metadata.content_type == "prose":
+                assert "|---" not in c.text
+
+    def test_hotspot_table_keeps_header_and_caption(self, doc_chunks: list[Chunk]) -> None:
+        sec = [c for c in doc_chunks if c.metadata.source_citation == "IEC 62446-1 Sec 7.2"]
+        assert len(sec) == 1
+        text = sec[0].text
+        assert "| Thermal delta (delta T) | Severity class | Required action |" in text
+        assert "Greater than 25 C" in text and "Greater than 15 C" in text
+        assert "Thermal delta is measured" in text  # caption folded in
+        assert "7 Infrared Thermographic Inspection > 7.2" in sec[0].metadata.section_path
+
+    def test_unnumbered_preamble_not_chunked(self, doc_chunks: list[Chunk]) -> None:
+        assert not any("Synthetic field guide" in c.text for c in doc_chunks)
+        assert not any("Illustrative service manual" in c.text for c in doc_chunks)
+
+    def test_long_prose_splits_but_tables_never_do(self) -> None:
+        paras = "\n\n".join(f"Paragraph {i} " + "lorem ipsum " * 30 for i in range(8))
+        table = "| a | b |\n|---|---|\n" + "\n".join(f"| row{i} | {'x' * 40} |" for i in range(60))
+        doc = (
+            "---\ndoc_id: t\ndoc_type: manual\ncitation_prefix: Test\n---\n"
+            f"## 1 Long\n\n{paras}\n\n## 2 Big table\n\nLead-in.\n\n{table}\n"
+        )
+        chunks = chunk_markdown(doc, max_chars=800)
+        prose = [c for c in chunks if c.metadata.section_id == "1"]
+        assert len(prose) > 1 and all(c.metadata.content_type == "prose" for c in prose)
+        assert [c.metadata.chunk_index for c in prose] == list(range(len(prose)))
+        big = [c for c in chunks if c.metadata.section_id == "2"]
+        assert len(big) == 1 and len(big[0].text) > 800 and table in big[0].text
+
+    def test_headings_inside_code_fences_ignored(self) -> None:
+        doc = "---\ndoc_id: t\ndoc_type: manual\ncitation_prefix: T\n---\n## 1 Real\n\n```\n## 9 Fake\n```\n"
+        assert {c.metadata.section_id for c in chunk_markdown(doc)} == {"1"}
+
+    @pytest.mark.parametrize(
+        "doc, match",
+        [
+            ("## 1 No front matter\n", "front-matter"),
+            ("---\ndoc_id: x\ndoc_type: blog\ncitation_prefix: X\n---\n", "doc_type"),
+            ("---\ndoc_id: x\ndoc_type: manual\n---\n", "citation_prefix"),
+        ],
+    )
+    def test_front_matter_validation(self, doc: str, match: str) -> None:
+        with pytest.raises(ValueError, match=match):
+            parse_front_matter(doc)
+
+    def test_pdf_heading_promotion(self) -> None:
+        md = pdf_text_to_markdown("7 Infrared Inspection\nbody text.\n7.2 Hotspot classification\nmore. 5.2 is a ref.")
+        assert "## 7 Infrared Inspection" in md and "### 7.2 Hotspot classification" in md
+        assert "more. 5.2 is a ref." in md
+
+
+# ----------------------------------------------------------------------------
+# Phase 3: ingest + retrieval (fake Pinecone / embeddings)
+# ----------------------------------------------------------------------------
+
+
+@pytest.fixture
+def rag_settings(tmp_path: Path) -> Settings:
+    s = Settings(
+        data_dir=tmp_path / "data", embedding_dimension=None, pinecone_index_name="test-idx",
+        pinecone_namespace="ns", upsert_batch_size=10, _env_file=None,  # type: ignore[call-arg]
+    )
+    write_reference_docs(s.docs_dir)
+    return s
+
+
+@pytest.fixture
+def loaded_index(rag_settings: Settings, fake_pinecone: FakePineconeClient, fake_embedder: FakeEmbedder) -> FakeIndex:
+    ingest(rag_settings, pinecone_client=fake_pinecone, embedder=fake_embedder)
+    return fake_pinecone.Index("test-idx")
+
+
+class TestIngest:
+    def test_creates_serverless_cosine_index(self, rag_settings: Settings, fake_pinecone: FakePineconeClient,
+                                             fake_embedder: FakeEmbedder) -> None:
+        summary = ingest(rag_settings, pinecone_client=fake_pinecone, embedder=fake_embedder)
+        (call,) = fake_pinecone.create_calls
+        assert call["metric"] == "cosine" and call["dimension"] == FAKE_DIM
+        assert call["spec"].cloud == "aws" and call["spec"].region == "us-east-1"
+        n_chunks = len(chunk_directory(rag_settings.docs_dir))
+        index = fake_pinecone.Index("test-idx")
+        assert summary["upserted"] == n_chunks == index.count("ns")
+        assert index.upsert_calls == -(-n_chunks // 10)  # batched by upsert_batch_size
+
+    def test_records_carry_text_and_metadata(self, loaded_index: FakeIndex) -> None:
+        for rec in loaded_index.namespaces["ns"].values():
+            meta = rec["metadata"]
+            assert {"text", "doc_id", "doc_type", "section_id", "section_title", "source_citation"} <= meta.keys()
+            assert all(isinstance(v, (str, int)) for v in meta.values()), "Pinecone metadata must be flat"
+
+    def test_reingest_is_idempotent_and_drops_stale(self, rag_settings: Settings, fake_pinecone: FakePineconeClient,
+                                                    fake_embedder: FakeEmbedder, loaded_index: FakeIndex) -> None:
+        before = loaded_index.count("ns")
+        stale = {"id": "iec_62446_safety_and_testing::sec-99::0", "values": [0.0] * FAKE_DIM,
+                 "metadata": {"doc_id": "iec_62446_safety_and_testing", "text": "old", "source_citation": "x"}}
+        loaded_index.upsert(vectors=[stale], namespace="ns")
+        ingest(rag_settings, pinecone_client=fake_pinecone, embedder=fake_embedder)
+        assert loaded_index.count("ns") == before
+        assert stale["id"] not in loaded_index.namespaces["ns"]
+
+    def test_reset_recreates_index(self, rag_settings: Settings, fake_pinecone: FakePineconeClient,
+                                   fake_embedder: FakeEmbedder, loaded_index: FakeIndex) -> None:
+        summary = ingest(rag_settings, reset=True, pinecone_client=fake_pinecone, embedder=fake_embedder)
+        assert fake_pinecone.deleted == ["test-idx"] and len(fake_pinecone.create_calls) == 2
+        assert fake_pinecone.Index("test-idx") is not loaded_index
+        assert summary["upserted"] == fake_pinecone.Index("test-idx").count("ns")
+
+    def test_dimension_auto_detected(self, rag_settings: Settings, fake_pinecone: FakePineconeClient) -> None:
+        summary = ingest(rag_settings, pinecone_client=fake_pinecone, embedder=FakeEmbedder(dim=384))
+        assert summary["dimension"] == 384 == fake_pinecone.create_calls[0]["dimension"]
+
+    def test_model_change_requires_reset(self, rag_settings: Settings, fake_pinecone: FakePineconeClient,
+                                         loaded_index: FakeIndex) -> None:
+        """Index built with a 512-d model; switching to a 384-d model must fail loudly."""
+        with pytest.raises(ValueError, match="--reset"):
+            ingest(rag_settings, pinecone_client=fake_pinecone, embedder=FakeEmbedder(dim=384))
+        summary = ingest(rag_settings, reset=True, pinecone_client=fake_pinecone, embedder=FakeEmbedder(dim=384))
+        assert summary["dimension"] == 384
+
+    def test_explicit_dimension_must_match_model(self, rag_settings: Settings,
+                                                 fake_pinecone: FakePineconeClient) -> None:
+        wrong = rag_settings.model_copy(update={"embedding_dimension": 1536})
+        with pytest.raises(ValueError, match="EMBEDDING_DIMENSION=1536"):
+            ingest(wrong, pinecone_client=fake_pinecone, embedder=FakeEmbedder())
+        assert fake_pinecone.create_calls == [], "no index may be created with a wrong dimension"
+
+    def test_embedder_count_mismatch_raises(self, doc_chunks: list[Chunk]) -> None:
+        class Broken(FakeEmbedder):
+            def embed_documents(self, texts: list[str]) -> list[list[float]]:
+                return super().embed_documents(texts)[:-1]
+
+        with pytest.raises(RuntimeError, match="vectors"):
+            upsert_chunks(doc_chunks, FakeIndex(FAKE_DIM), Broken(), "ns")
+
+
+class TestRetriever:
+    def _search(self, index: FakeIndex, embedder: FakeEmbedder, query: str, **kw: Any) -> list:
+        kw.setdefault("min_score", 0.0)
+        return retrieve_docs(query, index=index, embedder=embedder, namespace="ns", **kw)
+
+    def test_finds_hotspot_threshold_section(self, loaded_index: FakeIndex, fake_embedder: FakeEmbedder) -> None:
+        hits = self._search(loaded_index, fake_embedder, "hotspot thermal delta severity class required action")
+        assert len(hits) == 4
+        assert hits[0].source_citation == "IEC 62446-1 Sec 7.2"
+        assert [h.score for h in hits] == sorted((h.score for h in hits), reverse=True)
+
+    def test_doc_type_filter(self, loaded_index: FakeIndex, fake_embedder: FakeEmbedder) -> None:
+        hits = self._search(loaded_index, fake_embedder, "hotspot eligibility thermal delta claim", doc_types=["warranty"])
+        assert hits and all(h.doc_type == "warranty" for h in hits)
+        assert "PV Module Warranty Sec 4.1" in {h.source_citation for h in hits}
+        assert loaded_index.query_calls[-1]["filter"] == {"doc_type": {"$in": ["warranty"]}}
+
+    def test_score_threshold_drops_weak_matches(self, loaded_index: FakeIndex, fake_embedder: FakeEmbedder) -> None:
+        assert self._search(loaded_index, fake_embedder, "insulation resistance", min_score=0.999) == []
+        loose = self._search(loaded_index, fake_embedder, "insulation resistance", min_score=0.0)
+        assert len(loose) == 4 and loose[1].score > loose[2].score
+        tight = self._search(loaded_index, fake_embedder, "insulation resistance", min_score=loose[1].score)
+        assert [h.chunk_id for h in tight] == [h.chunk_id for h in loose[:2]]
+
+    def test_top_k_and_empty_query(self, loaded_index: FakeIndex, fake_embedder: FakeEmbedder) -> None:
+        assert len(self._search(loaded_index, fake_embedder, "arc fault recovery", top_k=2)) == 2
+        n_calls = len(loaded_index.query_calls)
+        assert self._search(loaded_index, fake_embedder, "   ") == []
+        assert len(loaded_index.query_calls) == n_calls, "blank query must not hit Pinecone"
+        with pytest.raises(ValueError):
+            self._search(loaded_index, fake_embedder, "x", top_k=0)
+
+    def test_build_filter(self) -> None:
+        assert build_filter(None) is None and build_filter([]) is None
+        assert build_filter(["manual", "standard", "manual"]) == {"doc_type": {"$in": ["manual", "standard"]}}
+        with pytest.raises(ValueError, match="Unknown"):
+            build_filter(["blog"])
+
+    def test_default_clients_and_healthcheck(self, loaded_index: FakeIndex, fake_embedder: FakeEmbedder) -> None:
+        rag_clients.set_clients(embedder=fake_embedder, index=loaded_index)
+        try:
+            hits = retrieve_docs("lockout tagout procedure", min_score=0.0, namespace="ns")
+            assert hits[0].source_citation == "IEC 62446-1 Sec 4.3"
+            health = rag_clients.pinecone_healthcheck()
+            assert health["ok"] and health["total_vector_count"] == loaded_index.count("ns")
+        finally:
+            rag_clients.reset_clients()
+
+    def test_healthcheck_reports_failure(self) -> None:
+        class Down:
+            def describe_index_stats(self) -> None:
+                raise ConnectionError("unreachable")
+
+        rag_clients.set_clients(index=Down())
+        try:
+            health = rag_clients.pinecone_healthcheck()
+            assert health == {"ok": False, "error": "ConnectionError: unreachable"}
+        finally:
+            rag_clients.reset_clients()
+
+    def test_openrouter_embedder_config(self) -> None:
+        """Non-OpenAI endpoint: no `dimensions` param sent, no tiktoken pre-tokenisation."""
+        s = Settings(
+            _env_file=None, openai_api_key="test-key", openai_base_url="https://openrouter.ai/api/v1",  # type: ignore[call-arg]
+            embedding_model="nvidia/nemotron-3.5-embed-1b:free", embedding_dimension=None,
+        )
+        emb = rag_clients.build_embedder(s)
+        assert emb.model == "nvidia/nemotron-3.5-embed-1b:free"
+        assert emb.dimensions is None and emb.check_embedding_ctx_length is False
+        assert emb.openai_api_base == "https://openrouter.ai/api/v1"
+
+    def test_missing_keys_raise_clear_error(self) -> None:
+        s = Settings(_env_file=None, openai_api_key=None, pinecone_api_key=None)  # type: ignore[call-arg]
+        with pytest.raises(rag_clients.MissingCredentialsError, match="OPENAI_API_KEY"):
+            rag_clients.build_embedder(s)
+        with pytest.raises(rag_clients.MissingCredentialsError, match="PINECONE_API_KEY"):
+            rag_clients.build_pinecone_client(s)
