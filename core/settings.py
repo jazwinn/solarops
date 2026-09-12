@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field, SecretStr, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -63,6 +63,19 @@ class Settings(BaseSettings):
     retrieval_min_score: float = 0.15
     embed_batch_size: int = 64
     upsert_batch_size: int = 100
+
+    # --- Agent ------------------------------------------------------------
+    llm_temperature: float = 0.0
+    llm_timeout_s: float = 45.0
+    llm_max_retries: int = 2
+    # "json_schema" (strict) suits OpenAI models; "function_calling" is the
+    # most portable choice for other OpenRouter providers.
+    llm_structured_method: Literal["json_schema", "function_calling", "json_mode"] = "json_schema"
+    rag_min_relevant_chunks: int = 2
+    rag_max_retrieval_attempts: int = 2  # first search + one rewrite
+    rag_max_candidates: int = 8  # chunks sent for relevance grading per attempt
+    # "flag": annotate unsupported numeric thresholds; "strip": drop the statement.
+    grounding_mode: Literal["flag", "strip"] = "flag"
 
     # --- Runtime ---------------------------------------------------------
     log_level: str = "INFO"

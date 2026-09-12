@@ -148,3 +148,86 @@ def fake_embedder() -> FakeEmbedder:
 @pytest.fixture
 def fake_pinecone() -> FakePineconeClient:
     return FakePineconeClient()
+
+
+# ----------------------------------------------------------------------------
+# Fake chat model with structured output
+# ----------------------------------------------------------------------------
+
+# Only real source headers (line-anchored), never prompt text that mentions "SOURCE".
+_SOURCE_TAG_RE = re.compile(r"^SOURCE \[([^\]]+)\]", re.M)
+
+
+def _messages_text(messages: Any) -> str:
+    return "\n".join(getattr(m, "content", str(m)) for m in messages)
+
+
+def default_structured_handler(schema: type, text: str) -> Any:
+    """Plausible, well-behaved LLM outputs keyed by the requested schema."""
+    from agent.state import ChunkGrade, InputScreen, RewrittenQuery, TriageReport
+
+    if schema is InputScreen:
+        off_topic = any(w in text.lower() for w in ("stock", "world cup", "recipe", "bitcoin"))
+        return InputScreen(category="out_of_scope" if off_topic else "in_scope", reason="fake classifier")
+    if schema is ChunkGrade:
+        return ChunkGrade(relevant=True, reason="fake grader")
+    if schema is RewrittenQuery:
+        return RewrittenQuery(query="rewritten: hotspot thermal delta severity classification")
+    if schema is TriageReport:
+        cites = list(dict.fromkeys(_SOURCE_TAG_RE.findall(text)))
+        first = cites[0] if cites else "none"
+        return TriageReport(
+            operator_answer=f"See the cited procedure [{first}].",
+            diagnosis_summary="Fake diagnosis.",
+            immediate_safety_actions=[f"Isolate the string before inspection [{first}]"],
+            troubleshooting_steps=[f"Follow the documented procedure [{c}]" for c in cites[:2]],
+            warranty_assessment="Not assessed: no warranty source retrieved.",
+            citations=cites[:2],
+        )
+    raise NotImplementedError(schema)
+
+
+class _FakeStructured:
+    def __init__(self, llm: "FakeLLM", schema: type) -> None:
+        self.llm, self.schema = llm, schema
+
+    def invoke(self, messages: Any) -> Any:
+        text = _messages_text(messages)
+        self.llm.calls.append((self.schema.__name__, text))
+        handler = self.llm.handlers.get(self.schema, default_structured_handler)
+        out = handler(self.schema, text)
+        if isinstance(out, Exception):
+            raise out
+        return out
+
+    def batch(self, inputs: list[Any], return_exceptions: bool = False) -> list[Any]:
+        results = []
+        for messages in inputs:
+            try:
+                results.append(self.invoke(messages))
+            except Exception as exc:  # noqa: BLE001
+                if not return_exceptions:
+                    raise
+                results.append(exc)
+        return results
+
+
+class FakeLLM:
+    """Stands in for ChatOpenAI: `with_structured_output(schema).invoke/batch`."""
+
+    def __init__(self, handlers: dict[type, Any] | None = None) -> None:
+        self.handlers: dict[type, Any] = handlers or {}
+        self.calls: list[tuple[str, str]] = []
+        self.methods: list[str] = []
+
+    def with_structured_output(self, schema: type, method: str = "json_schema", **_: Any) -> _FakeStructured:
+        self.methods.append(method)
+        return _FakeStructured(self, schema)
+
+    def calls_for(self, schema_name: str) -> list[str]:
+        return [t for name, t in self.calls if name == schema_name]
+
+
+@pytest.fixture
+def fake_llm() -> FakeLLM:
+    return FakeLLM()
