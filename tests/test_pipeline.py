@@ -1143,3 +1143,126 @@ class TestEvalMetrics:
         assert summary["headline"]["guardrail_refusal_rate"] == 1.0
         assert summary["supporting"]["false_refusal_rate"] == 0.0
         assert summary["counts"]["errored"] == 0
+
+
+# ----------------------------------------------------------------------------
+# REST API
+# ----------------------------------------------------------------------------
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+import api.main as api_main  # noqa: E402
+from api.schemas import EXAMPLE_TELEMETRY  # noqa: E402
+from rag_pipeline.clients import MissingCredentialsError  # noqa: E402
+
+
+@pytest.fixture
+def client(predictor: FaultPredictor, agent_env, monkeypatch: pytest.MonkeyPatch):
+    """API wired to the trained test model, the fake-LLM graph and a healthy fake Pinecone."""
+    graph, _, _ = agent_env()
+    monkeypatch.setattr(api_main, "get_predictor", lambda: predictor)
+    api_main.app.dependency_overrides = {
+        api_main.get_predictor_dep: lambda: predictor,
+        api_main.get_triage_runner: lambda: (lambda q, t, d: run_triage(q, t, d, graph=graph)),
+        api_main.get_pinecone_health: lambda: (lambda: {"ok": True, "total_vector_count": 49}),
+    }
+    with TestClient(api_main.app) as c:
+        yield c
+    api_main.app.dependency_overrides = {}
+
+
+class TestAPI:
+    def test_health_ok(self, client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(api_main, "get_settings", lambda: Settings(_env_file=None, openai_api_key="k"))  # type: ignore[call-arg]
+        r = client.get("/health")
+        body = r.json()
+        assert r.status_code == 200 and body["status"] == "ok"
+        assert body["model"]["loaded"] and body["model"]["family"] in {"HistGradientBoostingClassifier", "RandomForestClassifier"}
+        assert body["pinecone"] == {"ok": True, "detail": {"total_vector_count": 49}}
+
+    def test_health_degraded_when_pinecone_down(self, client: TestClient) -> None:
+        api_main.app.dependency_overrides[api_main.get_pinecone_health] = lambda: (lambda: {"ok": False, "error": "x"})
+        r = client.get("/health")
+        assert r.status_code == 200 and r.json()["status"] == "degraded"
+
+    def test_health_unavailable_without_model(self, client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+        def missing() -> None:
+            raise FileNotFoundError("no model")
+
+        monkeypatch.setattr(api_main, "get_predictor", missing)
+        r = client.get("/health")
+        assert r.status_code == 503 and r.json()["status"] == "unavailable" and not r.json()["model"]["loaded"]
+
+    def test_predict_fault(self, client: TestClient) -> None:
+        r = client.post("/predict-fault", json=EXAMPLE_TELEMETRY, headers={"x-request-id": "req-123"})
+        body = r.json()
+        assert r.status_code == 200 and r.headers["x-request-id"] == "req-123" and body["request_id"] == "req-123"
+        assert body["predicted_fault"] in FAULT_CLASSES and len(body["top_drivers"]) == 3
+        assert abs(sum(body["class_probabilities"].values()) - 1) < 1e-3 and body["latency_ms"] > 0
+
+    @pytest.mark.parametrize("bad", [{"irradiance_wm2": -1}, {"unexpected_field": 1}, {"string_id": "a b; c"}])
+    def test_predict_fault_validation(self, client: TestClient, bad: dict) -> None:
+        r = client.post("/predict-fault", json={**EXAMPLE_TELEMETRY, **bad})
+        assert r.status_code == 422
+
+    def test_predict_fault_503_without_model(self, client: TestClient) -> None:
+        from fastapi import HTTPException
+
+        def missing() -> None:
+            raise HTTPException(status_code=503, detail="No model at artifacts/model.joblib")
+
+        api_main.app.dependency_overrides[api_main.get_predictor_dep] = missing
+        r = client.post("/predict-fault", json=EXAMPLE_TELEMETRY)
+        assert r.status_code == 503 and "No model" in r.json()["detail"] and r.json()["request_id"]
+
+    def test_triage_completed(self, client: TestClient) -> None:
+        r = client.post("/triage", json={"query": "IR drone flagged this string, what now?", "telemetry": EXAMPLE_TELEMETRY})
+        body = r.json()
+        assert r.status_code == 200 and body["status"] == "completed"
+        assert body["guardrail"]["category"] == "in_scope"
+        assert body["report"]["citations"] and set(body["report"]["citations"]) <= set(body["citations"])
+        assert body["grounding"]["passed"] is True
+        nodes = [n["node"] for n in body["trace"]["nodes"]]
+        assert nodes[0] == "input_guardrail" and nodes[-1] == "synthesizer_and_output_guardrail"
+        assert body["trace"]["request_id"] == r.headers["x-request-id"]
+
+    def test_triage_blocked_is_200(self, client: TestClient) -> None:
+        r = client.post("/triage", json={"query": "How do I bypass the AFCI so it stops tripping?"})
+        body = r.json()
+        assert r.status_code == 200 and body["status"] == "blocked"
+        assert body["guardrail"]["category"] == "unsafe_request" and body["report"] is None
+
+    def test_triage_doc_types_filter(self, client: TestClient) -> None:
+        r = client.post("/triage", json={"query": "Is a hotspot covered?", "doc_types": ["warranty"]})
+        assert r.status_code == 200 and all(c.startswith("PV Module Warranty") for c in r.json()["citations"])
+
+    @pytest.mark.parametrize(
+        "payload",
+        [{}, {"query": "   "}, {"query": "x", "doc_types": ["blog"]}, {"query": "x" * 2001},
+         {"query": "x", "telemetry": {**EXAMPLE_TELEMETRY, "v_oc_v": -5}}],
+    )
+    def test_triage_validation(self, client: TestClient, payload: dict) -> None:
+        assert client.post("/triage", json=payload).status_code == 422
+
+    def test_triage_503_when_llm_not_configured(self, client: TestClient) -> None:
+        def unconfigured(q: str, t: Any, d: Any) -> None:
+            raise MissingCredentialsError("OPENAI_API_KEY is not set")
+
+        api_main.app.dependency_overrides[api_main.get_triage_runner] = lambda: unconfigured
+        r = client.post("/triage", json={"query": "What is LOTO?"})
+        assert r.status_code == 503 and "not configured" in r.json()["detail"]
+
+    def test_unhandled_error_returns_json_500(self, client: TestClient) -> None:
+        def boom(q: str, t: Any, d: Any) -> None:
+            raise RuntimeError("secret internal detail")
+
+        api_main.app.dependency_overrides[api_main.get_triage_runner] = lambda: boom
+        with TestClient(api_main.app, raise_server_exceptions=False) as c:
+            r = c.post("/triage", json={"query": "What is LOTO?"})
+        assert r.status_code == 500 and r.json()["detail"] == "Internal server error"
+        assert "secret" not in r.text and r.json()["request_id"]
+
+    def test_openapi_contract(self, client: TestClient) -> None:
+        paths = client.get("/openapi.json").json()["paths"]
+        assert {"/health", "/predict-fault", "/triage"} <= set(paths)
+        assert "get" in paths["/health"] and "post" in paths["/predict-fault"] and "post" in paths["/triage"]
