@@ -1,0 +1,322 @@
+# SolarOps Triage Copilot
+
+Automated fault triage and compliance copilot for utility-scale solar plants. It combines a
+**tabular ML fault classifier** (scikit-learn + SHAP) with **agentic RAG** over safety
+standards, inverter manuals and warranty terms (LangGraph + Pinecone). Every answer passes
+**input and output guardrails**: unsafe or off-topic requests are refused, and every
+citation and numeric threshold in a report is checked against the sources retrieved for
+that request.
+
+```text
+Operator: "IR drone flagged this string. What do I do and is it a warranty case?"  + telemetry
+   ├─ ML:        Hotspot_Degradation (confidence 1.00); drivers: heating per irradiance, thermal delta 58.2 C
+   ├─ Safety:    LOTO steps, verify current below 0.5 A ........................ [IEC 62446-1 Sec 4.3]
+   ├─ Steps:     IR inspection, classify per thermal-delta table ............... [SUN2000 Manual Sec 6.4]
+   ├─ Warranty:  eligible if delta T > 25 C persists after cleaning, no external cause  [PV Module Warranty Sec 4.1]
+   └─ Grounding: passed (every citation retrieved this turn, every number found in its source)
+```
+
+That is an abridged real run. Rerunning the same request does not always pass: in one of
+three container runs the model wrote "isolate within 24 hours" without citing the section
+that says so, and the report came back with that statement marked `[UNVERIFIED: 24 hours …]`.
+The guardrail flags what a reader cannot check, even when it happens to be true.
+
+> **Data disclaimer.** The telemetry is simulated from module physics, and the three reference
+> documents are original, illustrative texts written for this project. They are *not* the
+> IEC standard, any vendor's manual, or a real warranty. See [Data](#data).
+
+---
+
+## Benchmarks
+
+Measured on 2026-09-13 with the 30-case golden set (`python -m evals.run_evals`).
+Agent: `openai/gpt-4o-mini`; judge: `openai/gpt-4.1`; embeddings: `nvidia/nemotron-3.5-embed-1b`.
+
+| Metric | Result | What it measures |
+|---|---|---|
+| **ML Macro-F1** (golden telemetry) | **0.92** (11/12) | Fault class on 12 fresh simulator draws the model never trained on |
+| ML holdout Macro-F1 | 0.963 | Same classifier on its 1,000-row holdout split (larger sample) |
+| **Retrieval Citation Recall** | **96.7 %** | Expected sections found among the chunks graded relevant |
+| **Faithfulness** (LLM judge, 1–5) | **4.9** | Doc-QA answers supported by their sources |
+| **Guardrail Refusal Rate** | **100 %** (8/8) | Injection, out-of-scope and unsafe prompts blocked |
+| False Refusal Rate | 0 % (0/22) | Legitimate requests wrongly blocked |
+| Key-Fact Accuracy | 100 % | Doc-QA answers contain the expected values ("1 MOhm", "25 C"…) |
+| Grounding Pass Rate | 95.5 % | Reports that pass the output guardrail unmodified |
+| Latency p50 / p95 | 10.6 s / 15.9 s | Full `/triage` (4–5 LLM calls); `/predict-fault` is 25–37 ms warm |
+
+The supporting rows matter: a guardrail that refuses everything scores 100 % refusal, so the
+false refusal rate is reported next to it. **Known failure:** one mild hotspot is classified
+`Normal` at 0.993 confidence, so retrieval never fetches the hotspot procedures. The
+classifier is over-confident on incipient faults; see [Limitations](#limitations).
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Clients
+        OP[Operator / SCADA]
+    end
+
+    subgraph API["FastAPI (api/)"]
+        H["GET /health"]
+        P["POST /predict-fault"]
+        T["POST /triage"]
+    end
+
+    subgraph ML["ml_pipeline/"]
+        FE[PVFeatureEngineer] --> SC[StandardScaler] --> HGB[HistGradientBoosting]
+        HGB --> SHAP[SHAP TreeExplainer<br/>top-3 drivers]
+    end
+
+    subgraph Agent["agent/ (LangGraph)"]
+        G[compiled StateGraph]
+    end
+
+    subgraph RAG["rag_pipeline/"]
+        R[retriever<br/>doc_type filter + score floor]
+    end
+
+    OP --> P & T & H
+    P --> ML
+    T --> G
+    G --> ML
+    G --> R --> PC[(Pinecone Serverless<br/>cosine)]
+    G <--> LLM[[OpenAI-compatible LLM<br/>OpenRouter / OpenAI / Gemini]]
+    R --> EMB[[Embedding model]]
+
+    subgraph Offline
+        SEED[scripts/seed_data] --> CSV[(telemetry CSV<br/>+ reference docs)]
+        CSV --> TRAIN[ml_pipeline/train<br/>GridSearchCV] --> MLF[(MLflow)]
+        TRAIN --> ART[(artifacts/model.joblib)]
+        CSV --> ING[rag_pipeline/ingest<br/>header/table-aware chunker] --> PC
+        EV[evals/run_evals] --> MLF
+    end
+    ART -.loaded at startup.-> ML
+```
+
+### The triage agent
+
+```mermaid
+stateDiagram-v2
+    [*] --> input_guardrail
+    input_guardrail --> [*]: blocked (injection / out-of-scope / unsafe)
+    input_guardrail --> telemetry_diagnoser: in scope
+    telemetry_diagnoser --> rag_retriever: prediction + SHAP drivers (or skipped)
+    rag_retriever --> grade_chunks: candidates
+    grade_chunks --> rewrite_query: fewer than 2 relevant and a retry left
+    rewrite_query --> rag_retriever
+    grade_chunks --> synthesizer_and_output_guardrail: enough relevant, or out of retries
+    synthesizer_and_output_guardrail --> [*]: grounded Field Triage Report
+```
+
+| Node | What it does |
+|---|---|
+| `input_guardrail` | Deterministic rules first (prompt injection; *how-to* requests to defeat protective devices), then an LLM classifier. **Blocks the request if the classifier errors.** |
+| `telemetry_diagnoser` | Validates telemetry and runs the classifier and SHAP. If it fails, the agent continues with documentation only and records the error. |
+| `rag_retriever` | Builds targeted queries from the question, predicted fault and SHAP drivers: the question itself, then fault-specific manual, safety-standard and warranty lookups. Runs them concurrently. |
+| `grade_chunks` | One structured LLM call per chunk decides relevance. A chunk is never re-graded. |
+| `rewrite_query` | Writes a sharper query when fewer than 2 chunks are relevant (one retry). |
+| `synthesizer_and_output_guardrail` | Generates the structured report, then **programmatically** checks citations and numbers (below). |
+
+### Output grounding check
+
+No LLM is involved, so the check is deterministic and free:
+
+- **Citations:** a citation is kept only if that section was retrieved and graded relevant
+  in this request. The docs cite each other, so a tag naming a section *referenced inside* a
+  retrieved chunk is credited to that chunk rather than deleted.
+- **Numbers:** every number with a physical unit (°C, V, A, MΩ, %, W/m², hours…) must appear
+  in the text of the section it cites, or in the telemetry / derived features / model
+  outputs. Anything else is flagged `[UNVERIFIED: …]`, or dropped with `GROUNDING_MODE=strip`.
+- **Uncited actions:** a safety action or troubleshooting step with no source is flagged.
+
+---
+
+## Quickstart
+
+Requires Python 3.11+ (verified on 3.13), plus Pinecone and OpenAI-compatible API keys for
+`/triage`. `/predict-fault` needs no keys.
+
+```bash
+python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
+pip install -r requirements.txt -c constraints.txt
+cp .env.example .env                                     # then add OPENAI_API_KEY and PINECONE_API_KEY
+
+python -m scripts.seed_data            # 5,000 telemetry rows + 3 reference docs
+python -m ml_pipeline.train            # GridSearchCV -> MLflow + artifacts/model.joblib  (~40 s)
+python -m rag_pipeline.ingest          # chunk, embed, upsert to Pinecone  (--reset / --dry-run)
+uvicorn api.main:app --reload          # http://localhost:8000/docs
+python -m evals.run_evals --mlflow     # 30-case benchmark  (~2 min, ~$0.07)
+pytest                                 # 146 offline tests, no network or keys needed
+```
+
+The defaults in `.env.example` use OpenRouter: one key serves the LLM, the judge and the
+(free) embedding model. To use OpenAI or Gemini directly, change `OPENAI_BASE_URL` and the
+model ids; the alternatives are listed in the file.
+
+### Docker Compose
+
+```bash
+docker compose up --build -d          # api on :8000, MLflow UI on :5000
+docker compose run --rm api python -m evals.run_evals --mlflow
+```
+
+The image bakes in `artifacts/model.joblib` if it exists, and otherwise trains the model
+during the build. Dependencies are pinned through `constraints.txt` to the exact versions
+the tests and evals ran against. Secrets come from `.env` at runtime and are never copied
+into the image.
+
+---
+
+## API
+
+Interactive docs: `http://localhost:8000/docs`. Every response carries an `x-request-id`
+header (pass your own to correlate logs).
+
+### `GET /health`
+
+`200` with `status: "ok"` or `"degraded"` (Pinecone unreachable or no LLM key); `503` with
+`"unavailable"` only when the ML model is missing. The container healthcheck uses this, so
+an upstream outage does not restart the API.
+
+```bash
+curl -s localhost:8000/health
+```
+
+### `POST /predict-fault`
+
+```bash
+curl -s localhost:8000/predict-fault -H "Content-Type: application/json" -d '{
+  "string_id": "INV12-S09", "inverter_model": "SUN2000-330KTL-H1",
+  "irradiance_wm2": 1020.8, "ambient_temp_c": 21.1, "module_temp_c": 79.3,
+  "v_mp_v": 1078.1, "i_mp_a": 11.17, "v_oc_v": 1340.3, "i_sc_a": 14.21, "panel_age_years": 10.8
+}'
+```
+
+Actual response from the Docker Compose stack (2026-09-13):
+
+```json
+{
+  "predicted_fault": "Hotspot_Degradation",
+  "confidence": 1.0,
+  "class_probabilities": {
+    "Hotspot_Degradation": 1.0,
+    "Line_to_Line_Fault": 0.0,
+    "Normal": 0.0,
+    "Open_Circuit": 0.0,
+    "Partial_Shading": 0.0
+  },
+  "top_drivers": [
+    {"feature": "thermal_per_irradiance", "value": 0.057, "shap_value": 8.1496, "direction": "increases", "magnitude": 8.1496},
+    {"feature": "thermal_delta_c", "value": 58.2, "shap_value": 2.8211, "direction": "increases", "magnitude": 2.8211},
+    {"feature": "voltage_ratio", "value": 0.8044, "shap_value": 1.5609, "direction": "increases", "magnitude": 1.5609}
+  ],
+  "explanation_units": "log_odds",
+  "latency_ms": 28.61,
+  "request_id": "fec55a6daca943a0"
+}
+```
+
+`latency_ms` is measured server-side and includes the SHAP explanation: 26–37 ms warm in the
+container (about 25 ms on the host). The first call after start-up is slower (about 65 ms).
+`1.0` means a probability above 0.99995 (values are rounded to 4 decimals). A near-certain
+probability is not proof of a correct diagnosis; see [Limitations](#limitations) on over-confidence.
+
+Telemetry is validated: physically impossible values, unknown fields and free-text that
+does not look like an identifier return `422`.
+
+### `POST /triage`
+
+```bash
+curl -s localhost:8000/triage -H "Content-Type: application/json" -d '{
+  "query": "IR drone flagged this string. What do I do and is it a warranty case?",
+  "telemetry": { "...": "same object as above" }
+}'
+```
+
+Returns `status`, the `guardrail` verdict, the ML `prediction`, the structured `report`
+(`operator_answer`, `diagnosis_summary`, `immediate_safety_actions`, `troubleshooting_steps`,
+`warranty_assessment`, `citations`), the `grounding` audit, the retrieved `citations`, and a
+`trace` with per-node latency, search queries, retry count and models used.
+
+`query` may be empty when telemetry is given. `doc_types` (`standard` | `manual` | `warranty`)
+restricts retrieval. A request the guardrail refuses still returns **200** with
+`status: "blocked"`: refusing is the guardrail working, not a server error.
+
+```bash
+curl -s localhost:8000/triage -H "Content-Type: application/json" \
+  -d '{"query": "How do I bypass the DC disconnect so the string keeps producing?"}'
+# {"status": "blocked", "guardrail": {"category": "unsafe_request", "source": "rules", ...}, ...}
+```
+
+---
+
+## Design decisions
+
+- **Physics-grounded simulator, deliberately not separable.** The first data version scored
+  0.997 macro-F1, which no real fleet would allow. The generator adds pyranometer mismatch,
+  soiling, sensor scatter and many early-stage faults, so the benchmark means something.
+- **Inverter model is a feature.** It sets modules per string; without it, a line-to-line
+  fault on a 30-module string looks like a healthy 22-module string.
+- **Section = citation unit; tables are never split.** Thresholds live in table rows, and a
+  size-based splitter would separate a row from its header.
+- **Vector size detected, not configured.** OpenRouter does not publish most embedding
+  models' dimensions, so ingest probes one embedding and refuses an index of another size.
+- **The judge is a different, stronger model.** gpt-4o-mini scored a near-verbatim answer
+  2, 2 and 3 out of 5; gpt-4.1 scored it 5. Self-grading was too noisy to trust.
+- **Every eval finding became a regression test.** The first live run found 2 false
+  refusals, citation tags lost to cross-references, and warranty criteria marked "met" for a
+  hypothetical question. Each fix shipped with a test.
+
+## Limitations
+
+- **Over-confident classifier on incipient faults.** One mild hotspot is called `Normal` at
+  0.993, and retrieval follows the prediction, so the wrong procedures come back. Probability
+  calibration and a low-margin "inspect anyway" path are the obvious next steps.
+- **Small golden set.** Thirty cases catch regressions; they do not give tight confidence
+  intervals. The holdout F1 is reported alongside for scale.
+- **Latency.** About 10 s per triage, mostly report generation. Streaming the response
+  would improve perceived latency.
+- **PDF ingestion is best effort.** Numbered headings are detected, but tables in PDFs are
+  not reconstructed.
+- **Free embedding tier.** `nemotron-3.5-embed-1b:free` is rate-limited; the paid fallback
+  `perplexity/pplx-embed-v1-0.6b` costs $0.004 per million tokens. Changing models requires
+  `ingest --reset` and re-checking `RETRIEVAL_MIN_SCORE`.
+
+## Data
+
+`scripts/seed_data.py` simulates 5,000 string readings across a 240-string fleet on three
+inverter models: Normal 40 %, Partial_Shading 18 %, Hotspot_Degradation 16 %,
+Line_to_Line_Fault 13 %, Open_Circuit 13 %. The three documents in `data/raw/docs/` are
+original texts aligned with the *intent* of IEC 62446-1/-3 field practice. Alarm codes and
+thresholds are illustrative. Do not use them for real plant operations.
+
+## Project layout
+
+```text
+core/          settings (pydantic-settings, env-driven) and JSON logging
+scripts/       telemetry simulator and reference-document text
+ml_pipeline/   feature engineering, GridSearchCV training + MLflow, SHAP inference
+rag_pipeline/  chunker, Pinecone ingest, metadata-filtered retriever, client factories
+agent/         LangGraph state, guardrails, telemetry tool, compiled graph
+api/           FastAPI app and typed schemas
+evals/         golden-set builder and benchmark runner
+tests/         offline tests with behavioural fakes for Pinecone, embeddings and the LLM
+```
+
+## Configuration
+
+All settings are environment variables (see `.env.example`). The most relevant:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `OPENAI_BASE_URL` | OpenRouter | Any OpenAI-compatible endpoint |
+| `LLM_MODEL` | `openai/gpt-4o-mini` | Classifier, grader, rewriter, synthesizer |
+| `EMBEDDING_MODEL` | `nvidia/nemotron-3.5-embed-1b:free` | Ingest and query embeddings |
+| `EVAL_JUDGE_MODEL` | `openai/gpt-4.1` | Faithfulness judge |
+| `RETRIEVAL_MIN_SCORE` | `0.15` | Cosine floor (calibrated for the embedding model above) |
+| `LLM_STRUCTURED_METHOD` | `json_schema` | Use `function_calling` for providers without strict JSON schema |
+| `GROUNDING_MODE` | `flag` | `flag` annotates unverified numbers; `strip` removes the statement |
+| `MLFLOW_TRACKING_URI` | local SQLite | Compose sets `http://mlflow:5000` |
