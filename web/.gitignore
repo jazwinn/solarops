@@ -1,0 +1,5 @@
+node_modules/
+dist/
+*.tsbuildinfo
+# intermediate of `npm run gen:api`; src/api/schema.ts is the committed contract
+openapi.json

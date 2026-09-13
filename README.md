@@ -148,9 +148,14 @@ python -m scripts.seed_data            # 5,000 telemetry rows + 3 reference docs
 python -m ml_pipeline.train            # GridSearchCV -> MLflow + artifacts/model.joblib  (~40 s)
 python -m rag_pipeline.ingest          # chunk, embed, upsert to Pinecone  (--reset / --dry-run)
 uvicorn api.main:app --reload          # http://localhost:8000/docs
+npm --prefix web install && npm --prefix web run dev   # operator console: http://localhost:5173
 python -m evals.run_evals --mlflow     # 30-case benchmark  (~2 min, ~$0.07)
 pytest                                 # 146 offline tests, no network or keys needed
 ```
+
+The operator console in [`web/`](web/README.md) is a React + TypeScript interface over the
+API: the string's I–V curve against a healthy estimate, the diagnosis with its drivers, and
+the sourced triage report. Its types are generated from the API's OpenAPI schema.
 
 The defaults in `.env.example` use OpenRouter: one key serves the LLM, the judge and the
 (free) embedding model. To use OpenAI or Gemini directly, change `OPENAI_BASE_URL` and the
@@ -302,6 +307,7 @@ ml_pipeline/   feature engineering, GridSearchCV training + MLflow, SHAP inferen
 rag_pipeline/  chunker, Pinecone ingest, metadata-filtered retriever, client factories
 agent/         LangGraph state, guardrails, telemetry tool, compiled graph
 api/           FastAPI app and typed schemas
+web/           React + TypeScript operator console (Vite), typed from the OpenAPI schema
 evals/         golden-set builder and benchmark runner
 tests/         offline tests with behavioural fakes for Pinecone, embeddings and the LLM
 ```
