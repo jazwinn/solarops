@@ -118,7 +118,12 @@ def build_search_plan(query: str, prediction: dict[str, Any] | None, doc_types: 
     """Targeted queries: the question itself + fault-specific troubleshooting, safety and warranty lookups."""
     fault = prediction["predicted_fault"] if prediction else None
     keywords = FAULT_KEYWORDS.get(fault or "", "")
-    drivers = " ".join(FEATURE_PHRASES.get(d["feature"], d["feature"]) for d in (prediction or {}).get("top_drivers", []))
+    # Inverter one-hot drivers ("inv__SUN2000-330KTL-H1") carry no searchable meaning.
+    drivers = " ".join(
+        FEATURE_PHRASES.get(d["feature"], d["feature"])
+        for d in (prediction or {}).get("top_drivers", [])
+        if not d["feature"].startswith("inv__")
+    )
 
     candidates: list[tuple[str, list[str] | None]] = []
     base = " ".join(p for p in (query.strip(), fault.replace("_", " ") if fault else "", keywords) if p)
@@ -140,6 +145,45 @@ def build_search_plan(query: str, prediction: dict[str, Any] | None, doc_types: 
         if types is not False and q.strip():
             plan.append({"query": " ".join(q.split()), "doc_types": types})
     return plan
+
+
+MAX_CHUNKS_PER_SECTION = 2
+
+
+def select_candidates(
+    per_query: list[list[RetrievedChunk]],
+    graded: set[str],
+    max_candidates: int,
+    per_section: int = MAX_CHUNKS_PER_SECTION,
+) -> list[RetrievedChunk]:
+    """Choose the chunks to send for relevance grading.
+
+    Interleaves the queries' ranked results (each query's best hit, then each one's
+    second, ...) instead of sorting globally by score. A broad, high-scoring query (the
+    power-off procedure) otherwise fills every slot and the fault-specific query's hits
+    (the matching alarm entry) never reach the grader (eval tri-07). Also skips chunks
+    already graded, verbatim copies from other model manuals, and more than
+    `per_section` chunks of one section.
+    """
+    chosen: list[RetrievedChunk] = []
+    seen_ids: set[str] = set()
+    seen_bodies: set[str] = set()
+    per_cite: dict[str, int] = {}
+    ranked = [sorted(hits, key=lambda h: h.score, reverse=True) for hits in per_query]
+    for rank in range(max((len(r) for r in ranked), default=0)):
+        for hits in ranked:
+            if rank >= len(hits) or len(chosen) >= max_candidates:
+                continue
+            h = hits[rank]
+            body = _body_key(h.text)
+            if (h.chunk_id in graded or h.chunk_id in seen_ids or body in seen_bodies
+                    or per_cite.get(h.source_citation, 0) >= per_section):
+                continue
+            chosen.append(h)
+            seen_ids.add(h.chunk_id)
+            seen_bodies.add(body)
+            per_cite[h.source_citation] = per_cite.get(h.source_citation, 0) + 1
+    return chosen
 
 
 def _body_key(text: str) -> str:
@@ -274,7 +318,6 @@ def build_graph(deps: AgentDeps) -> Any:
         plan = state.get("search_plan") if attempts > 0 else None
         plan = plan or build_search_plan(state.get("query", ""), state.get("prediction"), state.get("doc_types"))
         graded = set(state.get("graded_ids", []))
-        best: dict[str, RetrievedChunk] = {}
         errors: list[str] = []
 
         # The three SUN2000 manuals share chapters verbatim; scope inverter results to the
@@ -288,21 +331,13 @@ def build_graph(deps: AgentDeps) -> Any:
         # Queries are independent network round-trips (embed + Pinecone): run them concurrently.
         with ThreadPoolExecutor(max_workers=min(4, len(plan)) or 1) as pool:
             futures = [pool.submit(search, item) for item in plan]
+        per_query: list[list[RetrievedChunk]] = []
         for fut in futures:
             try:
-                hits = fut.result()
+                per_query.append(fut.result())
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"retrieval_failed: {type(exc).__name__}: {exc}")
-                continue
-            for h in hits:
-                if h.chunk_id not in graded and (h.chunk_id not in best or h.score > best[h.chunk_id].score):
-                    best[h.chunk_id] = h
-        # Without a model filter, identical chapters from several manuals would crowd out
-        # other sources: keep the best-scoring copy of each body text.
-        unique: dict[str, RetrievedChunk] = {}
-        for c in sorted(best.values(), key=lambda c: c.score, reverse=True):
-            unique.setdefault(_body_key(c.text), c)
-        candidates = list(unique.values())[: s.rag_max_candidates]
+        candidates = select_candidates(per_query, graded, s.rag_max_candidates)
         return {
             "candidates": [c.model_dump() for c in candidates],
             "retrieval_attempts": attempts + 1,

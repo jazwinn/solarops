@@ -301,7 +301,7 @@ from rag_pipeline.chunker import (  # noqa: E402
     parse_front_matter,
 )
 from rag_pipeline.ingest import ingest, upsert_chunks  # noqa: E402
-from rag_pipeline.retriever import build_filter, retrieve_docs  # noqa: E402
+from rag_pipeline.retriever import RetrievedChunk, build_filter, retrieve_docs  # noqa: E402
 from scripts.reference_docs import REFERENCE_DOCS  # noqa: E402
 from tests.conftest import FAKE_DIM, FakeEmbedder, FakeIndex, FakePineconeClient, default_structured_handler  # noqa: E402
 
@@ -933,6 +933,38 @@ class TestTools:
         # Hotspot procedures live in the module maker's O&M manual; power-off in both.
         assert [p["doc_types"] for p in plan] == [None, ["module"], ["inverter", "module"], ["warranty"]]
         assert "hotspot" in plan[0]["query"].lower() and "module heating per irradiance" in plan[1]["query"]
+
+    def test_search_plan_drops_inverter_onehot_drivers(self) -> None:
+        pred = _fake_prediction("Line_to_Line_Fault").model_dump()
+        pred["top_drivers"][0]["feature"] = "inv__SUN2000-330KTL-H1"
+        assert all("inv__" not in p["query"] for p in build_search_plan("q", pred, None))
+
+    def test_candidates_interleave_queries_and_cap_sections(self) -> None:
+        """Regression (eval tri-07): a high-scoring power-off query filled all 8 slots with
+        four chunks of one section, so the backfeed alarm entry was never graded."""
+        from agent.graph import select_candidates
+
+        def hit(cite: str, n: int, score: float) -> RetrievedChunk:
+            return RetrievedChunk(text=f"[{cite} | x]\nbody {cite} {n}", score=score, source_citation=cite,
+                                  chunk_id=f"{cite}::{n}", doc_id="d", doc_type="inverter", section_id="1",
+                                  section_title="t")
+
+        broad = [hit("Manual Sec 8.7", n, 0.9 - n / 100) for n in range(6)] + [hit("Manual Sec 8.3", 0, 0.8)]
+        specific = [hit("Huawei Inverter Alarm 2012", 0, 0.5)]
+        chosen = [c.source_citation for c in select_candidates([broad, specific], set(), max_candidates=8)]
+        assert "Huawei Inverter Alarm 2012" in chosen
+        assert chosen.count("Manual Sec 8.7") == 2
+
+    def test_candidates_skip_graded_and_verbatim_copies(self) -> None:
+        from agent.graph import select_candidates
+
+        a = RetrievedChunk(text="[SUN2000-100KTL Manual Sec 1.1 | x]\nSame safety text.", score=0.9,
+                           source_citation="SUN2000-100KTL Manual Sec 1.1", chunk_id="a", doc_id="a",
+                           doc_type="inverter", section_id="1.1", section_title="t")
+        b = a.model_copy(update={"text": "[SUN2000-330KTL Manual Sec 1.1 | x]\nSame safety text.",
+                                 "source_citation": "SUN2000-330KTL Manual Sec 1.1", "chunk_id": "b"})
+        c = a.model_copy(update={"chunk_id": "c", "text": "[X Sec 2 | x]\nOther.", "source_citation": "X Sec 2"})
+        assert [x.chunk_id for x in select_candidates([[a, b, c]], {"c"}, 8)] == ["a"]
 
     def test_search_plan_uses_real_alarm_names(self) -> None:
         plan = build_search_plan("Triage it", _fake_prediction("Open_Circuit").model_dump(), None)
