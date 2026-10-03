@@ -434,7 +434,7 @@ export interface components {
              * Doc Types
              * @description Restrict retrieval to these document types.
              */
-            doc_types?: ("standard" | "manual" | "warranty")[] | null;
+            doc_types?: ("module" | "inverter" | "warranty")[] | null;
             /**
              * Query
              * @description Operator question. May be empty if telemetry is given.

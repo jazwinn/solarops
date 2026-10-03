@@ -41,13 +41,22 @@ NODE_GRADER = "grade_chunks"
 NODE_REWRITER = "rewrite_query"
 NODE_SYNTHESIZER = "synthesizer_and_output_guardrail"
 
-# Domain vocabulary used to turn an ML prediction into targeted search queries.
+# Domain vocabulary used to turn an ML prediction into targeted search queries. The
+# alarm names are the real Huawei SUN2000 alarms each fault raises, so a query lands
+# on the matching Alarm Reference entry.
 FAULT_KEYWORDS: dict[str, str] = {
-    "Normal": "healthy string normal operating range verification",
-    "Partial_Shading": "partial shading mismatch bypass diode activation low Vmp/Voc ratio",
-    "Line_to_Line_Fault": "line-to-line fault low Voc shorted modules string current backfeed",
-    "Open_Circuit": "open circuit string loss near-zero current blown fuse disconnected connector",
-    "Hotspot_Degradation": "hotspot thermal delta infrared inspection cell degradation power loss",
+    "Normal": "string performance routine inspection",
+    "Partial_Shading": "String Power Abnormal shading obstruction soiling cleaning bypass diode",
+    "Line_to_Line_Fault": "String Current Backfeed String Short-Circuited Low Insulation Resistance shorted modules",
+    "Open_Circuit": "PV String Loss disconnected connector cable string current zero",
+    "Hotspot_Degradation": "hot spot infrared thermal imager temperature difference cells overheating",
+}
+# Which document types hold the troubleshooting procedure for each fault.
+FAULT_DOC_TYPES: dict[str, list[str]] = {
+    "Partial_Shading": ["inverter", "module"],
+    "Line_to_Line_Fault": ["inverter"],
+    "Open_Circuit": ["inverter"],
+    "Hotspot_Degradation": ["module"],
 }
 FEATURE_PHRASES: dict[str, str] = {
     "voltage_ratio": "Vmp/Voc voltage ratio",
@@ -115,10 +124,15 @@ def build_search_plan(query: str, prediction: dict[str, Any] | None, doc_types: 
     base = " ".join(p for p in (query.strip(), fault.replace("_", " ") if fault else "", keywords) if p)
     candidates.append((base, None))
     if fault and fault != "Normal":
-        candidates.append((f"{fault.replace('_', ' ')} troubleshooting procedure {keywords} {drivers}", ["manual"]))
-        candidates.append((f"DC isolation lockout-tagout safety actions before working on a string with {keywords}", ["standard"]))
+        candidates.append(
+            (f"{fault.replace('_', ' ')} troubleshooting {keywords} {drivers}", FAULT_DOC_TYPES.get(fault, ["inverter"]))
+        )
+        candidates.append(
+            ("power-off for maintenance: measure PV string current with a clamp meter, turn off DC switches, "
+             "PPE, safety before touching modules or connectors", ["inverter", "module"])
+        )
     if (fault in WARRANTY_RELEVANT) or "warrant" in query.lower() or "rma" in query.lower():
-        candidates.append((f"warranty eligibility exclusions claim evidence {keywords}", ["warranty"]))
+        candidates.append((f"limited warranty performance warranty claim procedure liability exemptions {keywords}", ["warranty"]))
 
     plan: list[dict[str, Any]] = []
     for q, wanted in candidates:
@@ -126,6 +140,11 @@ def build_search_plan(query: str, prediction: dict[str, Any] | None, doc_types: 
         if types is not False and q.strip():
             plan.append({"query": " ".join(q.split()), "doc_types": types})
     return plan
+
+
+def _body_key(text: str) -> str:
+    """Chunk text without its citation header, whitespace-normalised: equal for verbatim copies."""
+    return " ".join(_strip_context_header(text).split()).lower()
 
 
 def _prediction_context(prediction: dict[str, Any] | None) -> str:
@@ -203,9 +222,10 @@ Hard rules:
 1. Use ONLY the provided SOURCES and the ML diagnosis. Never use outside knowledge for
    procedures, thresholds or warranty terms.
 2. End every safety action and troubleshooting step with the citation tag of the source
-   it comes from, e.g. "[IEC 62446-1 Sec 4.1]". The tag is only the citation printed after
+   it comes from, e.g. "[SUN2000-330KTL Manual Sec 8.3]" or "[Huawei Inverter Alarm 2062]". The tag
+   is only the citation printed after
    the word SOURCE; never add section titles. In the `citations` list, write each citation
-   without brackets, e.g. "IEC 62446-1 Sec 4.1".
+   without brackets, e.g. "SUN2000-330KTL Manual Sec 8.3".
 3. Every number with a unit (temperatures, voltages, resistances, percentages, times)
    must be copied from a SOURCE or from the telemetry/diagnosis. Never estimate or invent one.
 4. If the sources do not cover something, say so explicitly instead of guessing.
@@ -257,8 +277,13 @@ def build_graph(deps: AgentDeps) -> Any:
         best: dict[str, RetrievedChunk] = {}
         errors: list[str] = []
 
+        # The three SUN2000 manuals share chapters verbatim; scope inverter results to the
+        # string's own model when telemetry names it.
+        model = (state.get("telemetry") or {}).get("inverter_model") or None
+
         def search(item: dict[str, Any]) -> list[RetrievedChunk]:
-            return deps.retrieve(item["query"], doc_types=item["doc_types"], top_k=s.retrieval_top_k)
+            return deps.retrieve(item["query"], doc_types=item["doc_types"], top_k=s.retrieval_top_k,
+                                 inverter_model=model)
 
         # Queries are independent network round-trips (embed + Pinecone): run them concurrently.
         with ThreadPoolExecutor(max_workers=min(4, len(plan)) or 1) as pool:
@@ -272,7 +297,12 @@ def build_graph(deps: AgentDeps) -> Any:
             for h in hits:
                 if h.chunk_id not in graded and (h.chunk_id not in best or h.score > best[h.chunk_id].score):
                     best[h.chunk_id] = h
-        candidates = sorted(best.values(), key=lambda c: c.score, reverse=True)[: s.rag_max_candidates]
+        # Without a model filter, identical chapters from several manuals would crowd out
+        # other sources: keep the best-scoring copy of each body text.
+        unique: dict[str, RetrievedChunk] = {}
+        for c in sorted(best.values(), key=lambda c: c.score, reverse=True):
+            unique.setdefault(_body_key(c.text), c)
+        candidates = list(unique.values())[: s.rag_max_candidates]
         return {
             "candidates": [c.model_dump() for c in candidates],
             "retrieval_attempts": attempts + 1,

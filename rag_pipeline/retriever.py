@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 
 from core.logging_utils import get_logger
 from core.settings import get_settings
-from rag_pipeline.chunker import VALID_DOC_TYPES
+from rag_pipeline.chunker import ALL_MODELS, VALID_DOC_TYPES
 from rag_pipeline.clients import Embedder, get_embedder, get_index
 
 logger = get_logger(__name__)
@@ -24,17 +24,28 @@ class RetrievedChunk(BaseModel):
     section_id: str
     section_title: str
     content_type: str = "prose"
+    publisher: str = ""
 
 
-def build_filter(doc_types: Iterable[str] | None) -> dict[str, Any] | None:
-    """Pinecone metadata filter restricting results to the given doc types."""
-    if not doc_types:
+def build_filter(doc_types: Iterable[str] | None, inverter_model: str | None = None) -> dict[str, Any] | None:
+    """Pinecone metadata filter for doc types and, optionally, one inverter model.
+
+    With `inverter_model`, chunks tagged for other inverter models are excluded, while
+    model-independent chunks (tagged "*": module documents, the shared alarm
+    reference) still match. Without it, every model's manual is searchable.
+    """
+    clauses: list[dict[str, Any]] = []
+    if doc_types:
+        types = sorted(set(doc_types))
+        unknown = set(types) - VALID_DOC_TYPES
+        if unknown:
+            raise ValueError(f"Unknown doc_types {sorted(unknown)}; expected subset of {sorted(VALID_DOC_TYPES)}")
+        clauses.append({"doc_type": {"$in": types}})
+    if inverter_model:
+        clauses.append({"inverter_models": {"$in": [inverter_model, ALL_MODELS]}})
+    if not clauses:
         return None
-    types = sorted(set(doc_types))
-    unknown = set(types) - VALID_DOC_TYPES
-    if unknown:
-        raise ValueError(f"Unknown doc_types {sorted(unknown)}; expected subset of {sorted(VALID_DOC_TYPES)}")
-    return {"doc_type": {"$in": types}}
+    return clauses[0] if len(clauses) == 1 else {"$and": clauses}
 
 
 def _get(obj: Any, key: str, default: Any = None) -> Any:
@@ -62,6 +73,7 @@ def _parse_matches(response: Any) -> list[RetrievedChunk]:
                 section_id=str(meta.get("section_id", "")),
                 section_title=meta.get("section_title", ""),
                 content_type=meta.get("content_type", "prose"),
+                publisher=meta.get("publisher", ""),
             )
         )
     return chunks
@@ -73,11 +85,12 @@ def retrieve_docs(
     top_k: int = 4,
     min_score: float | None = None,
     *,
+    inverter_model: str | None = None,
     index: Any = None,
     embedder: Embedder | None = None,
     namespace: str | None = None,
 ) -> list[RetrievedChunk]:
-    """Embed `query`, search Pinecone (optionally filtered by doc_type), drop low scores.
+    """Embed `query`, search Pinecone (filtered by doc type / inverter model), drop low scores.
 
     Returns at most `top_k` chunks, best first. Results below `min_score`
     (default `RETRIEVAL_MIN_SCORE`) are discarded, so an off-topic query can
@@ -95,7 +108,7 @@ def retrieve_docs(
     response = index.query(
         vector=embedder.embed_query(query),
         top_k=top_k,
-        filter=build_filter(doc_types),
+        filter=build_filter(doc_types, inverter_model),
         include_metadata=True,
         namespace=namespace or settings.pinecone_namespace,
     )
@@ -105,6 +118,7 @@ def retrieve_docs(
         "retrieval",
         extra={
             "doc_types": doc_types,
+            "inverter_model": inverter_model,
             "top_k": top_k,
             "returned": len(matches),
             "kept": len(kept),

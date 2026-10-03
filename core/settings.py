@@ -57,9 +57,9 @@ class Settings(BaseSettings):
 
     # --- Retrieval / ingestion --------------------------------------------
     retrieval_top_k: int = 4
-    # Cosine floor. Calibrated on nemotron-3.5-embed-1b (2026-09-11 spot check):
-    # correct sections scored 0.22-0.68, off-topic queries <= 0.07.
-    # Re-calibrate when EMBEDDING_MODEL changes.
+    # Cosine floor. Calibrated on nemotron-3.5-embed-1b over the LONGi / Huawei corpus
+    # (2026-10-03 spot check, 12 questions): correct sections scored 0.46-0.73,
+    # off-topic queries <= 0.10. Re-calibrate when EMBEDDING_MODEL or the corpus changes.
     retrieval_min_score: float = 0.15
     embed_batch_size: int = 64
     upsert_batch_size: int = 100

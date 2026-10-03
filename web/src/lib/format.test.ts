@@ -20,6 +20,12 @@ describe("parseStatement", () => {
     expect(parseStatement("No tags here.")).toEqual({ text: "No tags here.", citations: [], flags: [] });
   });
 
+  it("parses alarm citations", () => {
+    expect(parseStatement("Check the PE cable [Huawei Inverter Alarm 2062].")).toEqual({
+      text: "Check the PE cable.", citations: ["Huawei Inverter Alarm 2062"], flags: [],
+    });
+  });
+
   it("recognises the uncited flag", () => {
     expect(parseStatement("Open the breaker [UNCITED: no source tag]").flags).toEqual(["UNCITED: no source tag"]);
   });

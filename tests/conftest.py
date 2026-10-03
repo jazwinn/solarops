@@ -47,16 +47,23 @@ class FakeEmbedder:
 
 
 def _matches_filter(meta: dict[str, Any], flt: dict[str, Any] | None) -> bool:
+    """Pinecone filter semantics we use: $and, $eq, $in (list fields match on any element)."""
     if not flt:
         return True
     for key, cond in flt.items():
+        if key == "$and":
+            if not all(_matches_filter(meta, sub) for sub in cond):
+                return False
+            continue
         value = meta.get(key)
         if isinstance(cond, dict):
             for op, arg in cond.items():
                 if op == "$eq" and value != arg:
                     return False
-                if op == "$in" and value not in arg:
-                    return False
+                if op == "$in":
+                    present = set(value) if isinstance(value, list) else {value}
+                    if not present & set(arg):
+                        return False
                 if op not in {"$eq", "$in"}:
                     raise NotImplementedError(op)
         elif value != cond:

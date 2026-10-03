@@ -26,7 +26,7 @@ export interface Curve {
   endpoints: Endpoints;
 }
 
-/** Modules per string by inverter model (inverter manual Sec 2). */
+/** Modules per string by inverter model in the simulated fleet (scripts/seed_data.py). */
 export const MODULES_PER_STRING: Record<string, number> = {
   "SUN2000-100KTL-M1": 22,
   "SUN2000-215KTL-H3": 28,

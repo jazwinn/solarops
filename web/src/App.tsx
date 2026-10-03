@@ -20,7 +20,7 @@ export function App() {
     telemetry: firstPreset.telemetry,
     useTelemetry: true,
     query: firstPreset.query,
-    docTypes: ["standard", "manual", "warranty"],
+    docTypes: ["module", "inverter", "warranty"],
   });
   const [activePreset, setActivePreset] = useState<string | null>(firstPreset.id);
   const [busy, setBusy] = useState<"predict" | "triage" | null>(null);

@@ -1,4 +1,4 @@
-"""Generate realistic PV string telemetry + technical reference documents.
+"""Generate realistic PV string telemetry.
 
 Telemetry is simulated from first-principles module physics (single-diode-like
 irradiance/temperature scaling of Isc and Voc, NOCT cell-temperature model,
@@ -233,7 +233,7 @@ def generate_telemetry(n_rows: int = 5000, seed: int = 42) -> pd.DataFrame:
 
 
 def write_reference_docs(docs_dir: Path) -> list[Path]:
-    """Write the three Markdown reference documents."""
+    """Write the three illustrative Markdown fixtures (used by the offline tests)."""
     docs_dir.mkdir(parents=True, exist_ok=True)
     paths = []
     for filename, content in REFERENCE_DOCS.items():
@@ -259,9 +259,8 @@ def main() -> None:
         "telemetry_written",
         extra={"path": str(settings.telemetry_csv), "rows": len(df), "class_counts": df["fault_label"].value_counts().to_dict()},
     )
-
-    for path in write_reference_docs(settings.docs_dir):
-        logger.info("reference_doc_written", extra={"path": str(path)})
+    # The knowledge base is the official LONGi / Huawei PDFs (python -m scripts.fetch_docs).
+    # write_reference_docs() remains for tests, which use the illustrative fixtures offline.
 
 
 if __name__ == "__main__":

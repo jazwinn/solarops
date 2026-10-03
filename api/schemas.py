@@ -15,7 +15,7 @@ from agent.state import GroundingResult, InputScreen, TriageReport
 from agent.tools import TelemetryInput
 from ml_pipeline.inference import FaultPrediction
 
-DocType = Literal["standard", "manual", "warranty"]
+DocType = Literal["module", "inverter", "warranty"]
 
 # A real Hotspot_Degradation row from data/raw/pv_telemetry.csv (58 C above ambient).
 EXAMPLE_TELEMETRY: dict[str, Any] = {

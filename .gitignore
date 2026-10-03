@@ -24,3 +24,6 @@ evals/results/
 Thumbs.db
 .vscode/
 .idea/
+
+# Vendor PDFs (publishers' copyrighted material): fetched by scripts/fetch_docs.py
+data/raw/docs/vendor/

@@ -27,3 +27,7 @@ tests/
 docker-compose.yml
 Dockerfile
 .dockerignore
+
+# Vendor PDFs: copyrighted publisher documents, used only by ingest (not at runtime).
+# Excluded so a pushed image never redistributes them.
+data/raw/docs/vendor/

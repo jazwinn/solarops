@@ -63,9 +63,10 @@ export const PRESETS: Preset[] = [
   },
 ];
 
+// Answerable from the LONGi / Huawei documents in the knowledge base.
 export const DOC_QUESTIONS: string[] = [
-  "What is the minimum insulation resistance for a 1500 V string, and at what test voltage?",
-  "What PPE is required to measure an energised 1500 V DC string?",
-  "Does the module warranty cover hotspots caused by tree shading?",
-  "The inverter raised alarm 2002 DC arc fault. How do I recover safely?",
+  "What temperature difference between cells counts as a hot spot in an infrared inspection?",
+  "What does alarm 2062 Low Insulation Resistance mean, and how is it handled?",
+  "Before removing PV connectors, what string current must the clamp meter show?",
+  "How soon after a defect is found must a LONGi warranty claim be submitted?",
 ];

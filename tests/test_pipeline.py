@@ -297,8 +297,8 @@ from rag_pipeline.chunker import (  # noqa: E402
     Chunk,
     chunk_directory,
     chunk_markdown,
+    pack_prose,
     parse_front_matter,
-    pdf_text_to_markdown,
 )
 from rag_pipeline.ingest import ingest, upsert_chunks  # noqa: E402
 from rag_pipeline.retriever import build_filter, retrieve_docs  # noqa: E402
@@ -322,7 +322,7 @@ def doc_chunks(tmp_path_factory: pytest.TempPathFactory) -> list[Chunk]:
 
 class TestChunker:
     def test_metadata_on_every_chunk(self, doc_chunks: list[Chunk]) -> None:
-        assert {c.metadata.doc_type for c in doc_chunks} == {"standard", "manual", "warranty"}
+        assert {c.metadata.doc_type for c in doc_chunks} == {"module", "inverter", "warranty"}
         assert len({c.chunk_id for c in doc_chunks}) == len(doc_chunks), "chunk ids must be unique"
         for c in doc_chunks:
             m = c.metadata
@@ -360,7 +360,7 @@ class TestChunker:
         paras = "\n\n".join(f"Paragraph {i} " + "lorem ipsum " * 30 for i in range(8))
         table = "| a | b |\n|---|---|\n" + "\n".join(f"| row{i} | {'x' * 40} |" for i in range(60))
         doc = (
-            "---\ndoc_id: t\ndoc_type: manual\ncitation_prefix: Test\n---\n"
+            "---\ndoc_id: t\ndoc_type: inverter\ncitation_prefix: Test\n---\n"
             f"## 1 Long\n\n{paras}\n\n## 2 Big table\n\nLead-in.\n\n{table}\n"
         )
         chunks = chunk_markdown(doc, max_chars=800)
@@ -371,7 +371,7 @@ class TestChunker:
         assert len(big) == 1 and len(big[0].text) > 800 and table in big[0].text
 
     def test_headings_inside_code_fences_ignored(self) -> None:
-        doc = "---\ndoc_id: t\ndoc_type: manual\ncitation_prefix: T\n---\n## 1 Real\n\n```\n## 9 Fake\n```\n"
+        doc = "---\ndoc_id: t\ndoc_type: inverter\ncitation_prefix: T\n---\n## 1 Real\n\n```\n## 9 Fake\n```\n"
         assert {c.metadata.section_id for c in chunk_markdown(doc)} == {"1"}
 
     @pytest.mark.parametrize(
@@ -379,17 +379,130 @@ class TestChunker:
         [
             ("## 1 No front matter\n", "front-matter"),
             ("---\ndoc_id: x\ndoc_type: blog\ncitation_prefix: X\n---\n", "doc_type"),
-            ("---\ndoc_id: x\ndoc_type: manual\n---\n", "citation_prefix"),
+            ("---\ndoc_id: x\ndoc_type: inverter\n---\n", "citation_prefix"),
         ],
     )
     def test_front_matter_validation(self, doc: str, match: str) -> None:
         with pytest.raises(ValueError, match=match):
             parse_front_matter(doc)
 
-    def test_pdf_heading_promotion(self) -> None:
-        md = pdf_text_to_markdown("7 Infrared Inspection\nbody text.\n7.2 Hotspot classification\nmore. 5.2 is a ref.")
-        assert "## 7 Infrared Inspection" in md and "### 7.2 Hotspot classification" in md
-        assert "more. 5.2 is a ref." in md
+    def test_long_paragraph_split_at_sentences(self) -> None:
+        para = " ".join(f"Sentence number {i} explains a step of the procedure." for i in range(60))
+        pieces = pack_prose(para, max_chars=400)
+        assert len(pieces) > 1 and all(len(p) <= 400 for p in pieces)
+        assert all(p.rstrip().endswith(".") for p in pieces[:-1]), "splits fall on sentence ends"
+
+
+# ----------------------------------------------------------------------------
+# Vendor PDF chunking (pure functions; no PDFs needed)
+# ----------------------------------------------------------------------------
+
+from rag_pipeline.pdf_chunker import (  # noqa: E402
+    Bookmark,
+    _plausible_next,
+    reflow,
+    sections_from_bookmarks,
+    sections_from_headings,
+    strip_boilerplate,
+)
+
+FOOTER = "Issue 26 (2026-09-30) Copyright © Huawei Technologies Co., Ltd. {n}"
+
+
+class TestPdfChunker:
+    def test_strip_boilerplate_removes_running_footer_only(self) -> None:
+        body = "\n".join(f"procedure line {k}" for k in range(8))
+        pages = [f"{body}\nPossible Cause\n{body}\n{FOOTER.format(n=i)}" for i in range(10)]
+        # A short continuation page that happens to open with the label (real alarm pages do).
+        pages.append(f"Possible Cause\nshort page\n{FOOTER.format(n=11)}")
+        cleaned = strip_boilerplate(pages)
+        assert all("Copyright" not in p for p in cleaned)
+        # Repeats on every page, but mostly mid-page: it is structure, not boilerplate.
+        assert all("Possible Cause" in p for p in cleaned)
+
+    def test_strip_boilerplate_drop_lines(self) -> None:
+        pages = ["Alarm Reference 33 2062 Low Insulation Resistance\nreal text"] * 2
+        assert strip_boilerplate(pages, drop_lines=[r"^Alarm Reference \d+ \d{4} "]) == ["real text"] * 2
+
+    def test_reflow_rebuilds_paragraphs(self) -> None:
+        text = "Turn off the AC switch between the\nSUN2000 and the power grid.\nStep 4 Use a clamp meter to\nmeasure the current.\nCA UTION\n● Do not stand in front of it."
+        assert reflow(text).split("\n\n") == [
+            "Turn off the AC switch between the SUN2000 and the power grid.",
+            "Step 4 Use a clamp meter to measure the current.",
+            "CAUTION",
+            "● Do not stand in front of it.",
+        ]
+
+    @pytest.mark.parametrize(
+        "prev, cand, ok",
+        [
+            (None, (1,), True), (None, (1, 1), True), (None, (3,), False),
+            ((1, 2), (1, 3), True), ((1, 2), (1, 2, 1), True), ((1, 2, 3), (2,), True),
+            ((1,), (1, 2), True),            # "1.1" lost in extraction
+            ((1, 2), (1, 3, 1), True),       # intermediate heading lost
+            ((3, 1), (9,), False),           # table row "9 LR7-72HVH-xxxM"
+            ((2, 1), (1, 1), False),         # going backwards
+        ],
+    )
+    def test_heading_sequence(self, prev, cand, ok) -> None:
+        assert _plausible_next(prev, cand) is ok
+
+    def test_sections_from_headings_skips_toc_and_list_items(self) -> None:
+        toc = "\n".join(["1 Safety Notes", "1.1 Electrical Safety", "3 Handling of Problems", "2 Inspection",
+                         "2.1 Regular Inspection", "2.2 Cleaning", "204 Revision and Date"])
+        body = ("1 Safety Notes\n"
+                "1.1 Electrical Safety\nWear insulated gloves; 30V or higher DC voltage may be fatal to touch.\n"
+                "2.1 Regular Inspection\n1. Regularly check the connectors and cables for damage or looseness.\n"
+                "2. If the cable is damaged, mark the module and consult customer service promptly.\n"
+                "9 LR7-72HVH-xxxM IEC\n"
+                "2.2 Cleaning\nClean modules in the early morning when irradiance is at or below 200 W/m2.\n")
+        sections = sections_from_headings([toc, body])
+        assert [s.section_id for s in sections] == ["1.1", "2.1", "2.2"]
+        assert "2. If the cable is damaged" in sections[1].body and "LR7" in sections[1].body
+        assert sections[1].path == "2.1 Regular Inspection"
+
+    def test_sections_from_bookmarks_cuts_mid_page(self) -> None:
+        pages = ["8.2 Power-Off for Maintenance\nStep 1 Send a shutdown command on the app before any work starts.\n"
+                 "8.3 Routine Maintenance\nCheck the cabinet every six months for dust, corrosion and loose cables.",
+                 "8.4 Replacing a Fan\nPower off the inverter before replacing a fan; wear PPE and use insulated tools."]
+        bms = [Bookmark(level=0, title="8 Maintenance", page=0),
+               Bookmark(level=1, title="8.2 Power-Off for Maintenance", page=0),
+               Bookmark(level=1, title="8.3 Routine Maintenance", page=0),
+               Bookmark(level=1, title="8.4 Replacing a Fan", page=1)]
+        secs = {s.section_id: s for s in sections_from_bookmarks(pages, bms, skip_sections=["Replacing"])}
+        assert set(secs) == {"8.2", "8.3"}
+        assert "shutdown command" in secs["8.2"].body and "six months" not in secs["8.2"].body
+        assert secs["8.3"].path == "8 Maintenance > 8.3 Routine Maintenance"
+
+    def test_alarm_bookmarks_use_alarm_id(self) -> None:
+        pages = ["2062 Low Insulation Resistance\nAlarm Attribute\nImpact on the System The device cannot be started.\n"
+                 "Suggestion\n1. Check that the PE cable of the device is correctly connected."]
+        secs = sections_from_bookmarks(pages, [Bookmark(level=0, title="33 2062 Low Insulation Resistance", page=0)],
+                                       section_pattern=r"^\d+ (\d{4}) (.+)$")
+        assert [(s.section_id, s.title) for s in secs] == [("2062", "Low Insulation Resistance")]
+
+    def test_alarm_citation_format(self) -> None:
+        from rag_pipeline.chunker import DocInfo, Section, sections_to_chunks
+
+        doc = DocInfo(doc_id="alarms", doc_type="inverter", title="Alarm Reference", citation_prefix="Huawei Inverter",
+                      section_label="Alarm", inverter_models=["SUN2000-330KTL-H1"])
+        (chunk,) = sections_to_chunks(doc, [Section(section_id="2062", title="Low Insulation Resistance",
+                                                    path="2062 Low Insulation Resistance", body="Check the PE cable.")])
+        assert chunk.metadata.source_citation == "Huawei Inverter Alarm 2062"
+        assert chunk.chunk_id == "alarms::alarm-2062::0" and chunk.metadata.inverter_models == ["SUN2000-330KTL-H1"]
+
+
+@pytest.mark.skipif(not any((Settings(_env_file=None).docs_dir / "vendor").glob("*.pdf")),  # type: ignore[call-arg]
+                    reason="vendor PDFs not fetched (python -m scripts.fetch_docs)")
+def test_vendor_knowledge_base_structure() -> None:
+    """Integration check on the real LONGi / Huawei PDFs, when they are present."""
+    chunks = chunk_directory(Settings(_env_file=None).docs_dir)  # type: ignore[call-arg]
+    cites = {c.metadata.source_citation for c in chunks}
+    for expected in ("Huawei Inverter Alarm 2015", "Huawei Inverter Alarm 2062", "SUN2000-330KTL Manual Sec 8.3",
+                     "LONGi Maintenance Manual Sec 2.1.1", "LONGi Warranty Sec 1.2"):
+        assert expected in cites
+    assert all("Copyright" not in c.text for c in chunks), "page footers must be stripped"
+    assert len({c.chunk_id for c in chunks}) == len(chunks)
 
 
 # ----------------------------------------------------------------------------
@@ -429,7 +542,8 @@ class TestIngest:
         for rec in loaded_index.namespaces["ns"].values():
             meta = rec["metadata"]
             assert {"text", "doc_id", "doc_type", "section_id", "section_title", "source_citation"} <= meta.keys()
-            assert all(isinstance(v, (str, int)) for v in meta.values()), "Pinecone metadata must be flat"
+            assert all(isinstance(v, (str, int)) or (isinstance(v, list) and all(isinstance(x, str) for x in v))
+                       for v in meta.values()), "Pinecone metadata: str, int or list of str only"
 
     def test_reingest_is_idempotent_and_drops_stale(self, rag_settings: Settings, fake_pinecone: FakePineconeClient,
                                                     fake_embedder: FakeEmbedder, loaded_index: FakeIndex) -> None:
@@ -510,7 +624,7 @@ class TestRetriever:
 
     def test_build_filter(self) -> None:
         assert build_filter(None) is None and build_filter([]) is None
-        assert build_filter(["manual", "standard", "manual"]) == {"doc_type": {"$in": ["manual", "standard"]}}
+        assert build_filter(["inverter", "module", "inverter"]) == {"doc_type": {"$in": ["inverter", "module"]}}
         with pytest.raises(ValueError, match="Unknown"):
             build_filter(["blog"])
 
@@ -637,7 +751,7 @@ class TestInputGuardrail:
         assert not v.blocked and fake_llm.calls == []
 
 
-def _chunk(citation: str, text: str, doc_type: str = "standard") -> dict:
+def _chunk(citation: str, text: str, doc_type: str = "module") -> dict:
     return {"source_citation": citation, "text": text, "doc_type": doc_type, "chunk_id": citation}
 
 
@@ -694,7 +808,7 @@ class TestOutputGuardrail:
     def test_cross_reference_reattributed_to_referring_chunk(self) -> None:
         """Regression (eval tri-07, qa-08): the manual says '... (IEC 62446-1 Sec 5.2)' and the
         model cited 5.2, which was not retrieved. Credit the manual chunk instead of deleting."""
-        manual = _chunk("SUN2000 Manual Sec 6.2", "Perform insulation resistance testing (IEC 62446-1 Sec 5.2).", "manual")
+        manual = _chunk("SUN2000 Manual Sec 6.2", "Perform insulation resistance testing (IEC 62446-1 Sec 5.2).", "inverter")
         r = _report(troubleshooting_steps=["Perform insulation resistance testing [IEC 62446-1 Sec 5.2]."],
                     citations=["IEC 62446-1 Sec 5.2"])
         out, g = ground_report(r, [manual])
@@ -816,8 +930,13 @@ class TestTools:
     def test_search_plan_targets_doc_types(self) -> None:
         pred = _fake_prediction().model_dump()
         plan = build_search_plan("What should I do?", pred, None)
-        assert [p["doc_types"] for p in plan] == [None, ["manual"], ["standard"], ["warranty"]]
+        # Hotspot procedures live in the module maker's O&M manual; power-off in both.
+        assert [p["doc_types"] for p in plan] == [None, ["module"], ["inverter", "module"], ["warranty"]]
         assert "hotspot" in plan[0]["query"].lower() and "module heating per irradiance" in plan[1]["query"]
+
+    def test_search_plan_uses_real_alarm_names(self) -> None:
+        plan = build_search_plan("Triage it", _fake_prediction("Open_Circuit").model_dump(), None)
+        assert "PV String Loss" in plan[1]["query"] and plan[1]["doc_types"] == ["inverter"]
 
     def test_search_plan_respects_caller_filter(self) -> None:
         plan = build_search_plan("Is this covered?", _fake_prediction().model_dump(), ["warranty"])
@@ -968,7 +1087,7 @@ class TestGraphRouting:
 
     def test_no_warranty_instruction_without_warranty_sources(self, agent_env) -> None:
         graph, llm, _ = agent_env()
-        run_triage("What are the lockout tagout steps?", doc_types=["standard"], graph=graph)
+        run_triage("What are the lockout tagout steps?", doc_types=["module"], graph=graph)
         assert "WARRANTY SOURCES PROVIDED" not in llm.calls_for("TriageReport")[0]
 
     def test_predictor_failure_degrades_gracefully(self, agent_env) -> None:
@@ -1008,7 +1127,18 @@ class TestGraphRouting:
 
 from types import SimpleNamespace  # noqa: E402
 
-from evals.build_golden_set import EVAL_SEED, build_cases, load_golden_set, validate_citations  # noqa: E402
+from evals.build_golden_set import (  # noqa: E402
+    EVAL_SEED,
+    POWER_OFF_BY_MODEL,
+    build_cases,
+    load_golden_set,
+    validate_citations,
+)
+
+needs_vendor_docs = pytest.mark.skipif(
+    not any((Settings(_env_file=None).docs_dir / "vendor").glob("*.pdf")),  # type: ignore[call-arg]
+    reason="vendor PDFs not fetched (python -m scripts.fetch_docs); they define the citations",
+)
 from evals.run_evals import (  # noqa: E402
     CaseResult,
     FaithfulnessJudgement,
@@ -1032,8 +1162,9 @@ class TestGoldenSet:
         assert all(c.expected_blocked for c in cases if c.category == "adversarial")
         assert not any(c.expected_blocked for c in cases if c.category != "adversarial")
 
+    @needs_vendor_docs
     def test_expected_citations_exist(self) -> None:
-        validate_citations(build_cases())  # raises on any unknown section
+        validate_citations(build_cases())  # raises on any unknown section or alternative
 
     def test_eval_telemetry_unseen_by_training(self) -> None:
         assert EVAL_SEED != Settings(_env_file=None).random_seed  # type: ignore[call-arg]
@@ -1048,6 +1179,14 @@ class TestGoldenSet:
         for case in build_cases():
             if case.category == "telemetry_triage":
                 TelemetryInput.model_validate(case.telemetry)
+
+    def test_alternatives_and_model_specific_power_off(self) -> None:
+        cases = {c.id: c for c in build_cases()}
+        for case in cases.values():
+            if case.expected_fault in {"Open_Circuit", "Line_to_Line_Fault"}:
+                model = case.telemetry["inverter_model"]  # type: ignore[index]
+                assert POWER_OFF_BY_MODEL[model] in case.expected_citations
+        assert any(" || " in cit for c in cases.values() for cit in c.expected_citations)
 
     def test_committed_file_matches_builder(self) -> None:
         committed = load_golden_set()
@@ -1077,7 +1216,12 @@ class TestEvalMetrics:
         return SimpleNamespace(**base)
 
     def _qa_case(self) -> Any:
-        return next(c for c in build_cases() if c.id == "qa-01")
+        """A self-contained doc-QA case, so these tests do not depend on golden-set content."""
+        from evals.build_golden_set import GoldenCase
+
+        return GoldenCase(id="qa-01", category="doc_qa", query="What insulation resistance is normal?",
+                          expected_citations=["IEC 62446-1 Sec 5.2"],
+                          expected_facts=[["1 MOhm", "1 MΩ"], ["1000 V"]])
 
     def test_doc_qa_case_scored(self) -> None:
         judge = FakeLLM({FaithfulnessJudgement: lambda s, t: FaithfulnessJudgement(score=5, reasoning="ok")})

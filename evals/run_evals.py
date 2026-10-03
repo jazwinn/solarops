@@ -69,9 +69,11 @@ def fact_hits(expected_facts: list[list[str]], text: str) -> list[bool]:
 
 
 def recall(expected: list[str], got: list[str]) -> float | None:
+    """Share of expected sources found. An entry "A || B" is found if any alternative is."""
     if not expected:
         return None
-    return sum(e in set(got) for e in expected) / len(expected)
+    found = set(got)
+    return sum(any(alt in found for alt in e.split(" || ")) for e in expected) / len(expected)
 
 
 def report_text(report: dict[str, Any] | None) -> str:
@@ -314,7 +316,8 @@ def render_table(summary: dict[str, Any], results: list[CaseResult]) -> str:
                 if r.expected_fault and r.predicted_fault != r.expected_fault:
                     why.append(f"fault {r.expected_fault} -> {r.predicted_fault} ({r.confidence})")
                 if r.retrieval_recall is not None and r.retrieval_recall < 1:
-                    missing = sorted(set(r.expected_citations) - set(r.retrieved_citations))
+                    got = set(r.retrieved_citations)
+                    missing = [e for e in r.expected_citations if not any(a in got for a in e.split(" || "))]
                     why.append(f"missing sources {missing}")
                 if r.fact_hits and not all(r.fact_hits):
                     why.append(f"facts {r.fact_hits}")

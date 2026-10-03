@@ -66,21 +66,23 @@ describe("App", () => {
       "/triage": { status: 200, body: {
         status: "completed", guardrail: { category: "in_scope", reason: "ok", source: "llm" }, prediction: PREDICTION,
         report: {
-          operator_answer: "Isolate the string within 24 hours [IEC 62446-1 Sec 7.2].",
+          operator_answer: "Mark the module and consult LONGi customer service [LONGi Maintenance Manual Sec 2.1.2].",
           diagnosis_summary: "Hotspot.",
-          immediate_safety_actions: ["Verify current below 0.5 A [IEC 62446-1 Sec 4.3]"],
-          troubleshooting_steps: ["Schedule an IR inspection [SUN2000 Manual Sec 6.4]", "Swap modules [UNCITED: no source tag]"],
+          immediate_safety_actions: ["Measure string current is at most 0.01 A with a clamp meter [SUN2000-330KTL Manual Sec 8.3]"],
+          troubleshooting_steps: ["Check the PE cable [Huawei Inverter Alarm 2062]", "Swap modules [UNCITED: no source tag]"],
           warranty_assessment: "Not assessed: no warranty source retrieved.",
-          citations: ["IEC 62446-1 Sec 7.2", "IEC 62446-1 Sec 4.3", "SUN2000 Manual Sec 6.4"],
+          citations: ["LONGi Maintenance Manual Sec 2.1.2", "SUN2000-330KTL Manual Sec 8.3", "Huawei Inverter Alarm 2062"],
         },
         grounding: { passed: false, mode: "flag", uncited_statements: ["Swap modules"], removed_citations: [], unsupported_numbers: [] },
-        citations: ["IEC 62446-1 Sec 7.2", "IEC 62446-1 Sec 4.3", "SUN2000 Manual Sec 6.4"], trace: TRACE,
+        citations: ["LONGi Maintenance Manual Sec 2.1.2", "SUN2000-330KTL Manual Sec 8.3", "Huawei Inverter Alarm 2062"], trace: TRACE,
       } },
     });
     render(<App />);
     fireEvent.click(screen.getByRole("button", { name: "Run triage" }));
     const safety = await screen.findByRole("region", { name: "Before anyone touches the equipment" });
-    expect(within(safety).getByText("IEC 62446-1 Sec 4.3")).toBeInTheDocument();
+    expect(within(safety).getByText("SUN2000-330KTL Manual Sec 8.3")).toBeInTheDocument();
+    expect(screen.getAllByText("Huawei Inverter Alarm 2062").length).toBeGreaterThan(0);
+    expect(screen.getByText("Huawei Inverter Alarm Reference")).toBeInTheDocument();
     expect(screen.getByText("No source given")).toBeInTheDocument();
     expect(screen.getByText(/could not be verified/)).toBeInTheDocument();
     expect(screen.getByText("Report and source check")).toBeInTheDocument();
@@ -112,7 +114,7 @@ describe("App", () => {
 
   it("disables triage when no document type is selected", () => {
     render(<App />);
-    for (const name of ["Safety standard", "Inverter manual", "Module warranty"]) fireEvent.click(screen.getByLabelText(name));
+    for (const name of ["Module O&M (LONGi)", "Inverter manuals (Huawei)", "Module warranty (LONGi)"]) fireEvent.click(screen.getByLabelText(name));
     expect(screen.getByRole("button", { name: "Run triage" })).toBeDisabled();
     expect(screen.getByText("Choose at least one document type to search.")).toBeInTheDocument();
   });

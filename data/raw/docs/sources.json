@@ -1,0 +1,161 @@
+{
+  "_comment": "Official vendor documents for the knowledge base. The PDFs are the publishers' copyrighted material: they are downloaded locally by `python -m scripts.fetch_docs` into data/raw/docs/vendor/ (git-ignored) and never committed. Equipment matches the simulated fleet: LONGi modules, Huawei SUN2000 inverters. Per document: doc_type (module | inverter | warranty), citation_prefix and section_label form the citation ('<prefix> <label> <section id>'), sectioning chooses PDF bookmarks or numbered headings, skip_sections are title regexes for non-citable or table-only sections.",
+  "documents": [
+    {
+      "id": "longi_maintenance_manual",
+      "title": "LONGi PV Module Maintenance Manual V2.0",
+      "publisher": "LONGi",
+      "role": "Module field safety, inspection and maintenance",
+      "url": "https://static.longi.com/LON_Gi_Maintenance_Manual_V2_0_EN_43815b2263.pdf",
+      "filename": "LONGi_Maintenance_Manual_V2.0_EN.pdf",
+      "doc_type": "module",
+      "citation_prefix": "LONGi Maintenance Manual",
+      "sectioning": "headings",
+      "skip_sections": [
+        "Revision"
+      ]
+    },
+    {
+      "id": "longi_user_manual_dgbg",
+      "title": "LONGi PV Module User Manual for DGBG (double-glass bifacial) v1.0",
+      "publisher": "LONGi",
+      "role": "Module installation, handling and electrical connection",
+      "url": "https://static.longi.com/LON_Gi_PV_Module_User_Manual_for_DGBG_1_0_260409_114d652c10.pdf",
+      "filename": "LONGi_PV_Module_User_Manual_DGBG_v1.0.pdf",
+      "doc_type": "module",
+      "citation_prefix": "LONGi Module User Manual",
+      "sectioning": "headings",
+      "skip_sections": [
+        "Revision"
+      ]
+    },
+    {
+      "id": "longi_limited_warranty_himo9_himo7",
+      "title": "LONGi Hi-MO 9, Hi-MO 7 and other Solar Modules - Limited Warranty (Distributed Generation Market)",
+      "publisher": "LONGi",
+      "role": "Module product and power warranty",
+      "url": "https://eu-files.longi.com/api/public/dl/mhr5okT9/EN/36_Limited_Warranty_LGiDG-12.3-S001-LONGi%20Hi-MO9%2C%20Hi-MO7%20and%20others%20Solar%20Modules%20(Distributed%20Generation%20Market).pdf?inline=true",
+      "filename": "LONGi_Limited_Warranty_Hi-MO9_Hi-MO7_DG.pdf",
+      "doc_type": "warranty",
+      "citation_prefix": "LONGi Warranty",
+      "sectioning": "headings",
+      "skip_sections": []
+    },
+    {
+      "id": "huawei_sun2000_75_125ktl_manual",
+      "title": "Huawei SUN2000-(75KTL, 100KTL, 110KTL, 125KTL) Series User Manual",
+      "publisher": "Huawei",
+      "role": "Inverter installation, alarms and troubleshooting",
+      "inverter_models": [
+        "SUN2000-100KTL-M1"
+      ],
+      "url": "https://download.huawei.com/edownload/e/download.do?actionFlag=download&nid=EDOC1100087908&partNo=6001&mid=SUPE_DOC",
+      "filename": "Huawei_SUN2000-75-125KTL_Series_User_Manual.pdf",
+      "doc_type": "inverter",
+      "citation_prefix": "SUN2000-100KTL Manual",
+      "sectioning": "bookmarks",
+      "skip_sections": [
+        "^About This Document",
+        "^Contents",
+        "Technical Specifications",
+        "Grid Codes",
+        "Acronyms",
+        "Contact Information",
+        "Customer Service",
+        "Resetting (?:a )?Password",
+        "Model Number",
+        "Label",
+        "Certificate",
+        "Product Model",
+        "Appearance",
+        "Dimensions"
+      ]
+    },
+    {
+      "id": "huawei_sun2000_196_215ktl_h3_manual",
+      "title": "Huawei SUN2000-(196KTL-H3, 200KTL-H3, 215KTL-H3) User Manual",
+      "publisher": "Huawei",
+      "role": "Inverter installation, alarms and troubleshooting",
+      "inverter_models": [
+        "SUN2000-215KTL-H3"
+      ],
+      "url": "https://download.huawei.com/edownload/e/download.do?actionFlag=download&nid=EDOC1100191089&partNo=6001&mid=SUPE_DOC",
+      "filename": "Huawei_SUN2000-196-215KTL-H3_User_Manual.pdf",
+      "doc_type": "inverter",
+      "citation_prefix": "SUN2000-215KTL Manual",
+      "sectioning": "bookmarks",
+      "skip_sections": [
+        "^About This Document",
+        "^Contents",
+        "Technical Specifications",
+        "Grid Codes",
+        "Acronyms",
+        "Contact Information",
+        "Customer Service",
+        "Resetting (?:a )?Password",
+        "Model Number",
+        "Label",
+        "Certificate",
+        "Product Model",
+        "Appearance",
+        "Dimensions"
+      ]
+    },
+    {
+      "id": "huawei_sun2000_250_330ktl_manual",
+      "title": "Huawei SUN2000-(250KTL, 280KTL, 300KTL, 330KTL) Series User Manual",
+      "publisher": "Huawei",
+      "role": "Inverter installation, alarms and troubleshooting",
+      "inverter_models": [
+        "SUN2000-330KTL-H1"
+      ],
+      "url": "https://download.huawei.com/edownload/e/download.do?actionFlag=download&nid=EDOC1100284360&partNo=6001&mid=SUPE_DOC",
+      "filename": "Huawei_SUN2000-250-330KTL_Series_User_Manual.pdf",
+      "doc_type": "inverter",
+      "citation_prefix": "SUN2000-330KTL Manual",
+      "sectioning": "bookmarks",
+      "skip_sections": [
+        "^About This Document",
+        "^Contents",
+        "Technical Specifications",
+        "Grid Codes",
+        "Acronyms",
+        "Contact Information",
+        "Customer Service",
+        "Resetting (?:a )?Password",
+        "Model Number",
+        "Label",
+        "Certificate",
+        "Product Model",
+        "Appearance",
+        "Dimensions"
+      ]
+    },
+    {
+      "id": "huawei_inverter_alarm_reference",
+      "title": "Huawei Inverter Alarm Reference",
+      "publisher": "Huawei",
+      "role": "Inverter alarm IDs, causes and handling suggestions (the user manuals point here)",
+      "inverter_models": [
+        "SUN2000-100KTL-M1",
+        "SUN2000-215KTL-H3",
+        "SUN2000-330KTL-H1"
+      ],
+      "url": "https://download.huawei.com/edownload/e/download.do?actionFlag=download&nid=EDOC1100345192&partNo=6001&mid=SUPE_DOC",
+      "filename": "Huawei_Inverter_Alarm_Reference.pdf",
+      "doc_type": "inverter",
+      "citation_prefix": "Huawei Inverter",
+      "section_label": "Alarm",
+      "sectioning": "bookmarks",
+      "section_pattern": "^\\d+ (\\d{4}) (.+)$",
+      "drop_lines": [
+        "^\\s*Alarm Reference \\d+ \\d{4} "
+      ],
+      "skip_sections": [
+        "^About This Document",
+        "^Contents",
+        "Description of Alarm Reference Items"
+      ]
+    }
+  ]
+}

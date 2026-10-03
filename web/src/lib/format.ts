@@ -76,7 +76,8 @@ export function seconds(ms: number): string {
   return ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.round(ms)} ms`;
 }
 
-const CITATION_TAG = /\s*\[([^[\]]*?\bSec\s+\d+(?:\.\d+)*)\]/g;
+// "[SUN2000-330KTL Manual Sec 8.3]" or "[Huawei Inverter Alarm 2062]"
+const CITATION_TAG = /\s*\[([^[\]]*?\b(?:Sec|Alarm)\s+\d+(?:\.\d+)*)\]/g;
 const FLAG_TAG = /\s*\[(UNVERIFIED|UNCITED)[^\]]*\]/g;
 
 export interface ParsedStatement {

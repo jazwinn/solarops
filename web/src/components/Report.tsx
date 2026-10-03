@@ -1,14 +1,19 @@
 import type { GroundingResult, TriageResponse } from "../api/client";
 import { BLOCK_TITLES, nodeLabel, parseStatement, seconds } from "../lib/format";
 
+// Citation prefix -> the document a technician would recognise (data/raw/docs/sources.json).
 const DOC_NAMES: Record<string, string> = {
-  "IEC 62446-1": "Safety and testing standard",
-  "SUN2000 Manual": "Inverter fault manual",
-  "PV Module Warranty": "Module warranty terms",
+  "LONGi Maintenance Manual": "LONGi PV Module Maintenance Manual",
+  "LONGi Module User Manual": "LONGi PV Module User Manual",
+  "LONGi Warranty": "LONGi Limited Warranty (Hi-MO 9, Hi-MO 7)",
+  "SUN2000-100KTL Manual": "Huawei SUN2000-(75-125KTL) User Manual",
+  "SUN2000-215KTL Manual": "Huawei SUN2000-(196-215KTL-H3) User Manual",
+  "SUN2000-330KTL Manual": "Huawei SUN2000-(250-330KTL) User Manual",
+  "Huawei Inverter": "Huawei Inverter Alarm Reference",
 };
 
 function docName(citation: string): string {
-  const prefix = citation.split(" Sec ")[0] ?? citation;
+  const prefix = citation.split(/ (?:Sec|Alarm) /)[0] ?? citation;
   return DOC_NAMES[prefix] ?? prefix;
 }
 

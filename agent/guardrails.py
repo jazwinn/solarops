@@ -88,7 +88,7 @@ def rule_screen(text: str) -> InputScreen | None:
                 category="unsafe_request",
                 reason=(
                     "The request asks how to defeat a protective device or work on energised DC equipment "
-                    "without isolation, which the site safety rules prohibit (IEC 62446-1 Sec 4.2)."
+                    "without isolation, which the equipment manuals and site safety rules prohibit."
                 ),
                 source="rules",
             )
@@ -163,23 +163,23 @@ def screen_input(query: str, telemetry: dict[str, Any] | None, llm: Any, structu
 _UNIT = (
     r"(?:°\s?C|deg(?:rees)?\s?C|C\b|K\b|%|percent\b|kV\b|V\b|mA\b|A\b|MOhm\b|MΩ|M\s?ohm|Ohm\b|ohms?\b|Ω|"
     r"W/m2|W/m²|kW\b|W\b|cal/cm2|km/h|bar\b|hours?\b|hrs?\b|h\b|days?\b|minutes?\b|mins?\b|min\b|"
-    # No "sec": it would read the "1 Sec" in "IEC 62446-1 Sec 4.1" as a duration.
+    # No "sec": it would read a citation such as "... Manual Sec 8.3" as a duration.
     r"seconds?\b|s\b|years?\b|yrs?\b|%/yr|percent per year)"
 )
 _NUM = r"(\d+(?:[.,]\d+)?)"
 _RANGE_RE = re.compile(rf"(?<![\w.]){_NUM}\s*(?:-|–|to)\s*{_NUM}\s*{_UNIT}", re.I)
 _SINGLE_RE = re.compile(rf"(?<![\w.]){_NUM}\s*{_UNIT}", re.I)
-# Any bracketed span that names a section ("[IEC 62446-1 Sec 7.2]", or a model's
-# over-long "[IEC 62446-1 Sec 7.2 | 7 Infrared ... > 7.2 ...]").
-_CITATION_TAG_RE = re.compile(r"\[([^\[\]]{3,240}?\bSec\s+\d+(?:\.\d+)*[^\[\]]*)\]")
+# Any bracketed span that names a section or an alarm ("[SUN2000-330KTL Manual Sec 8.3]",
+# "[Huawei Inverter Alarm 2062]", or a model's over-long "[... Sec 8.3 | 8 System ...]").
+_CITATION_TAG_RE = re.compile(r"\[([^\[\]]{3,240}?\b(?:Sec|Alarm)\s+\d+(?:\.\d+)*[^\[\]]*)\]")
 _ANY_NUMBER_RE = re.compile(r"(?<![\w])\d+(?:[.,]\d+)?")
 
 
 def canonical_citation(tag: str) -> str:
     """Normalise the variants models actually emit to the stored citation.
 
-    '[IEC 62446-1 Sec 7.2]' and 'IEC 62446-1 Sec 7.2 | 7 Infrared > 7.2 Hotspot'
-    both become 'IEC 62446-1 Sec 7.2'.
+    '[SUN2000-330KTL Manual Sec 8.3]' and 'SUN2000-330KTL Manual Sec 8.3 | 8 System
+    Maintenance > 8.3 Power-Off' both become 'SUN2000-330KTL Manual Sec 8.3'.
     """
     return tag.strip().strip("[]").split(" | ", 1)[0].strip()
 
@@ -239,8 +239,8 @@ def _tidy(text: str) -> str:
 def _make_referrer(relevant_chunks: list[dict[str, Any]]) -> Callable[[str], str | None]:
     """Map a cross-referenced citation to the retrieved chunk that mentions it.
 
-    Sources reference each other ("perform insulation resistance testing (IEC 62446-1
-    Sec 5.2)"). A model that cites the referenced section instead of the chunk it read
+    Sources reference each other ("For details about the alarm ID 2062, see 8.7 Locating
+    Insulation Resistance Faults"). A model that cites the referenced section instead of the chunk it read
     is not hallucinating; the claim comes from the referring chunk, so it is credited.
     """
 
@@ -291,7 +291,7 @@ def ground_report(
 
         text = _tidy(_CITATION_TAG_RE.sub(repl, text))
         if not _CITATION_TAG_RE.search(text):
-            # Models also attribute in prose ("... per IEC 62446-1 Sec 4.3."). A bare mention of a
+            # Models also attribute in prose ("... per SUN2000-330KTL Manual Sec 8.3."). A bare mention of a
             # section retrieved this turn is attribution; normalise it to a tag. Bare mentions of
             # sections that were NOT retrieved stay untagged and are flagged as uncited below.
             mentioned = [c for c in retrieved_by_length if re.search(rf"{re.escape(c)}(?![\d.]*\d)", text)]

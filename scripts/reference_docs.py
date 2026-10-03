@@ -1,19 +1,21 @@
-"""Source text for the three synthetic technical reference documents.
+"""Illustrative reference documents, used as OFFLINE TEST FIXTURES.
 
-These are ORIGINAL, illustrative documents written for this demo. They are
-paraphrased engineering guidance, not reproductions of the IEC standard, any
-manufacturer's manual, or any real warranty. Section numbers and tables are
-stable so that RAG citations (e.g. "IEC 62446-1 Sec 7.2") are verifiable.
+The production knowledge base is the official LONGi and Huawei PDFs listed in
+data/raw/docs/sources.json (fetched by scripts/fetch_docs.py). Those PDFs are not
+committed, so the test suite instead chunks, ingests and retrieves these three small
+original documents: they exercise the same code paths (numbered sections, Markdown
+tables, cross-references between documents) with deterministic content.
 
-Each document starts with a simple `key: value` front-matter block consumed by
-`rag_pipeline/chunker.py`.
+They are original, illustrative text, not reproductions of the IEC standard, any
+manufacturer's manual or any real warranty, and they are not ingested into the live
+index. Each starts with a `key: value` front-matter block read by rag_pipeline/chunker.py.
 """
 
 from __future__ import annotations
 
 IEC_62446_DOC = """---
 doc_id: iec_62446_safety_and_testing
-doc_type: standard
+doc_type: module
 title: PV Array Safety, Commissioning and Periodic Testing (IEC 62446-1 / 62446-3 aligned field guide)
 citation_prefix: IEC 62446-1
 ---
@@ -192,7 +194,7 @@ the LOTO permit number. Records must be retained for the life of the plant.
 
 INVERTER_MANUAL_DOC = """---
 doc_id: inverter_fault_manual_sun2000
-doc_type: manual
+doc_type: inverter
 title: SUN2000-Class String Inverter Fault and Troubleshooting Manual (illustrative)
 citation_prefix: SUN2000 Manual
 ---

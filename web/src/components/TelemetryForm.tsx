@@ -34,9 +34,9 @@ const GROUPS: { legend: string; fields: FieldSpec[] }[] = [
 ];
 
 const DOC_TYPE_OPTIONS: { value: DocType; label: string }[] = [
-  { value: "standard", label: "Safety standard" },
-  { value: "manual", label: "Inverter manual" },
-  { value: "warranty", label: "Module warranty" },
+  { value: "module", label: "Module O&M (LONGi)" },
+  { value: "inverter", label: "Inverter manuals (Huawei)" },
+  { value: "warranty", label: "Module warranty (LONGi)" },
 ];
 
 export interface FormState {
