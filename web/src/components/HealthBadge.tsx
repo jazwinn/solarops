@@ -6,10 +6,10 @@ type State = { kind: "loading" } | { kind: "ok"; health: HealthResponse } | { ki
 const POLL_MS = 30_000;
 
 function describe(h: HealthResponse): { label: string; detail: string; tone: "ok" | "warn" | "bad" } {
-  if (h.status === "unavailable") return { label: "Fault model missing", detail: "Train the model, then restart the API.", tone: "bad" };
-  if (!h.pinecone.ok) return { label: "Document search offline", detail: "Diagnosis works; triage reports cannot cite sources.", tone: "warn" };
-  if (!h.llm_configured) return { label: "Reports unavailable", detail: "No language model key is configured on the server.", tone: "warn" };
-  return { label: "All systems ready", detail: `Fault model ${h.model.family ?? ""}, document index connected.`, tone: "ok" };
+  if (h.status === "unavailable") return { label: "Fault check unavailable", detail: "The fault model is not loaded on the server.", tone: "bad" };
+  if (!h.pinecone.ok) return { label: "Manuals unavailable", detail: "Readings can be checked, but advice from the manuals can't be given right now.", tone: "warn" };
+  if (!h.llm_configured) return { label: "Advice unavailable", detail: "Readings can be checked, but step-by-step advice is switched off.", tone: "warn" };
+  return { label: "Ready", detail: "Fault check and manufacturers' manuals are both available.", tone: "ok" };
 }
 
 export function HealthBadge() {

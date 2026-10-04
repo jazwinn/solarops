@@ -156,9 +156,11 @@ python -m evals.run_evals --mlflow     # 30-case benchmark  (~2 min, ~$0.07)
 pytest                                 # 169 offline tests, no network or keys needed
 ```
 
-The operator console in [`web/`](web/README.md) is a React + TypeScript interface over the
-API: the string's I–V curve against a healthy estimate, the diagnosis with its drivers, and
-the sourced triage report. Its types are generated from the API's OpenAPI schema.
+The console in [`web/`](web/README.md) is a React + TypeScript interface designed for people
+without solar training: three guided steps, a plain-language verdict with urgency and a
+solar-cell power meter, the manufacturer's steps as a sourced checklist, and a glossary for
+every technical term. Engineers' views (I–V curve, model drivers, agent trace) are folded
+underneath. Its types are generated from the API's OpenAPI schema.
 
 The defaults in `.env.example` use OpenRouter: one key serves the LLM, the judge and the
 (free) embedding model. To use OpenAI or Gemini directly, change `OPENAI_BASE_URL` and the
