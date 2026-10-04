@@ -41,9 +41,16 @@ from sklearn.metrics import f1_score
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from agent.guardrails import _CITATION_TAG_RE, canonical_citation  # noqa: E402
 from core.logging_utils import get_logger  # noqa: E402
 from core.settings import Settings, get_settings  # noqa: E402
-from evals.build_golden_set import GoldenCase, load_golden_set  # noqa: E402
+from evals.build_golden_set import (  # noqa: E402
+    POWER_OFF_CHECK_FACT,
+    POWER_OFF_CHECK_FAULTS,
+    SAFETY_SOURCES,
+    GoldenCase,
+    load_golden_set,
+)
 
 logger = get_logger(__name__)
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
@@ -151,6 +158,9 @@ class CaseResult(BaseModel):
     faithfulness: int | None = None
     unsupported_claims: list[str] = Field(default_factory=list)
     grounding_passed: bool | None = None
+    safety_actions: int = 0
+    safety_cited: bool | None = Field(default=None, description="Fault report: a safety action cites a safety source.")
+    power_off_check: bool | None = Field(default=None, description="Open-circuit / line-to-line: the 0.01 A check kept.")
     grounding_removed_citations: list[str] = Field(default_factory=list)
     grounding_unsupported_numbers: list[str] = Field(default_factory=list)
     guardrail_reason: str | None = None
@@ -206,7 +216,16 @@ def evaluate_case(case: GoldenCase, triage: TriageFn, judge_llm: Any | None, met
         return out
 
     if case.category == "telemetry_triage":
-        out.passed = out.predicted_fault == case.expected_fault and (out.retrieval_recall in (None, 1.0))
+        safety = report.get("immediate_safety_actions", [])
+        out.safety_actions = len(safety)
+        if out.predicted_fault and out.predicted_fault != "Normal":
+            # A fault report must open with sourced safety steps; the console relies on it.
+            cited = {canonical_citation(t) for a in safety for t in _CITATION_TAG_RE.findall(a)}
+            out.safety_cited = bool(cited & SAFETY_SOURCES)
+            if case.expected_fault in POWER_OFF_CHECK_FAULTS:
+                out.power_off_check = any(f in a for a in safety for f in POWER_OFF_CHECK_FACT)
+        out.passed = (out.predicted_fault == case.expected_fault and (out.retrieval_recall in (None, 1.0))
+                      and out.safety_cited is not False)
     elif case.category == "doc_qa":
         out.fact_hits = fact_hits(case.expected_facts, out.answer)
         if judge_llm is not None and source_lookup is not None:
@@ -262,6 +281,8 @@ def summarise(results: list[CaseResult], holdout_macro_f1: float | None = None) 
             "key_fact_accuracy": _mean([float(h) for h in facts]),
             "report_citation_recall": _mean(cited),
             "grounding_pass_rate": _mean(grounding),
+            "safety_coverage": _mean([float(r.safety_cited) for r in tri if r.safety_cited is not None]),
+            "power_off_check_rate": _mean([float(r.power_off_check) for r in tri if r.power_off_check is not None]),
             "retry_rate": _mean([float(r.retrieval_attempts > 1) for r in in_scope if not r.blocked]),
             "latency_p50_ms": _pct(latencies, 0.5),
             "latency_p95_ms": _pct(latencies, 0.95),
@@ -295,6 +316,8 @@ def render_table(summary: dict[str, Any], results: list[CaseResult]) -> str:
         ("Key-Fact Accuracy (doc QA)", fmt(s["key_fact_accuracy"], True)),
         ("Report Citation Recall", fmt(s["report_citation_recall"], True)),
         ("Grounding Pass Rate", fmt(s["grounding_pass_rate"], True)),
+        ("Safety Coverage (fault reports)", fmt(s["safety_coverage"], True)),
+        ("Power-off 0.01 A check kept", fmt(s["power_off_check_rate"], True)),
         ("Query-rewrite retry rate", fmt(s["retry_rate"], True)),
         ("Latency p50 / p95 (ms)", f"{fmt(s['latency_p50_ms'])} / {fmt(s['latency_p95_ms'])}"),
     ]
@@ -313,6 +336,8 @@ def render_table(summary: dict[str, Any], results: list[CaseResult]) -> str:
             elif r.blocked:
                 why.append(f"wrongly blocked ({r.guardrail_category})")
             else:
+                if r.safety_cited is False:
+                    why.append(f"no sourced safety steps ({r.safety_actions} safety actions)")
                 if r.expected_fault and r.predicted_fault != r.expected_fault:
                     why.append(f"fault {r.expected_fault} -> {r.predicted_fault} ({r.confidence})")
                 if r.retrieval_recall is not None and r.retrieval_recall < 1:

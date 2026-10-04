@@ -259,8 +259,13 @@ def ground_report(
     telemetry: dict[str, Any] | None = None,
     prediction: dict[str, Any] | None = None,
     mode: Literal["flag", "strip"] = "flag",
+    require_safety: bool = False,
 ) -> tuple[TriageReport, GroundingResult]:
-    """Verify citations and numeric thresholds; return the corrected report and the audit result."""
+    """Verify citations and numeric thresholds; return the corrected report and the audit result.
+
+    With `require_safety` (a diagnosed fault that needs field work), a report whose safety
+    actions end up empty, whether omitted or stripped as unverifiable, fails grounding.
+    """
     by_citation: dict[str, list[str]] = {}
     for chunk in relevant_chunks:
         by_citation.setdefault(chunk["source_citation"], []).append(chunk["text"])
@@ -357,8 +362,12 @@ def ground_report(
         notes.append("No relevant documentation was retrieved; the report is not grounded in any source.")
     if reattributed:
         notes.append("Cross-referenced sections were credited to the retrieved chunk that cites them.")
+    missing_safety = require_safety and not grounded.immediate_safety_actions
+    if missing_safety:
+        notes.append("The diagnosed fault needs field work but the report has no safety actions.")
     result = GroundingResult(
-        passed=not removed and not unsupported and not uncited and bool(relevant_chunks),
+        passed=not removed and not unsupported and not uncited and not missing_safety and bool(relevant_chunks),
+        missing_safety=missing_safety,
         valid_citations=valid_citations,
         removed_citations=sorted(removed),
         reattributed_citations=reattributed,

@@ -885,6 +885,18 @@ class TestOutputGuardrail:
         _, g = ground_report(r, [HOTSPOT_CHUNK], telemetry=telemetry, prediction=prediction)
         assert g.unsupported_numbers == [] and g.passed
 
+    def test_require_safety_flags_empty_safety_actions(self) -> None:
+        r = _report(troubleshooting_steps=["Inspect [IEC 62446-1 Sec 7.2]"], citations=["IEC 62446-1 Sec 7.2"])
+        _, g = ground_report(r, [HOTSPOT_CHUNK], require_safety=True)
+        assert g.missing_safety and not g.passed
+        _, g = ground_report(r, [HOTSPOT_CHUNK])
+        assert not g.missing_safety and g.passed
+
+    def test_safety_stripped_as_unverifiable_still_counts_as_missing(self) -> None:
+        r = _report(immediate_safety_actions=["Isolate above 99 C [IEC 62446-1 Sec 7.2]"], citations=["IEC 62446-1 Sec 7.2"])
+        out, g = ground_report(r, [HOTSPOT_CHUNK], mode="strip", require_safety=True)
+        assert out.immediate_safety_actions == [] and g.missing_safety
+
     def test_no_sources_never_passes(self) -> None:
         _, g = ground_report(_report(), [])
         assert not g.passed and g.notes
@@ -926,6 +938,26 @@ class TestTools:
     def test_langchain_tool_contract(self) -> None:
         assert predict_fault_tool.name == "predict_pv_fault"
         assert predict_fault_tool.args_schema is TelemetryInput
+
+    def test_safety_query_is_required_only_for_faults(self) -> None:
+        from agent.graph import SAFETY_QUERY
+
+        fault_plan = build_search_plan("q", _fake_prediction("Open_Circuit").model_dump(), None)
+        assert [p["query"] for p in fault_plan if p["required"]] == [" ".join(SAFETY_QUERY.split())]
+        assert not any(p["required"] for p in build_search_plan("q", _fake_prediction("Normal").model_dump(), None))
+        assert not any(p["required"] for p in build_search_plan("What is LOTO?", None, None))
+
+    def test_take_required_top_distinct_hits(self) -> None:
+        from agent.graph import take_required
+
+        def hit(cid: str, cite: str, body: str, score: float) -> RetrievedChunk:
+            return RetrievedChunk(text=f"[{cite} | x]\n{body}", score=score, source_citation=cite, chunk_id=cid,
+                                  doc_id="d", doc_type="inverter", section_id="8.3", section_title="t")
+
+        hits = [hit("a", "M1 Sec 8.3", "Power-off steps.", 0.9), hit("b", "M2 Sec 8.2", "Power-off steps.", 0.85),
+                hit("c", "L Sec 1.3.1", "Wear insulated gloves.", 0.7), hit("d", "X Sec 2", "Other.", 0.6)]
+        assert [h.chunk_id for h in take_required(hits, exclude=set())] == ["a", "c"]
+        assert [h.chunk_id for h in take_required(hits, exclude={"a"})] == ["b", "c"]
 
     def test_search_plan_targets_doc_types(self) -> None:
         pred = _fake_prediction().model_dump()
@@ -983,7 +1015,8 @@ class TestTools:
         assert " | 7 Infrared" not in rendered and "Greater than 25 C" in rendered
 
     def test_search_plan_without_telemetry(self) -> None:
-        assert build_search_plan("What is LOTO?", None, None) == [{"query": "What is LOTO?", "doc_types": None}]
+        assert build_search_plan("What is LOTO?", None, None) == [
+            {"query": "What is LOTO?", "doc_types": None, "required": False}]
 
 
 # ----------------------------------------------------------------------------
@@ -1086,6 +1119,64 @@ class TestGraphRouting:
         res = run_triage("hotspot severity?", graph=graph)
         assert _nodes(res).count(NODE_RETRIEVER) == 2 and _nodes(res)[-1] == NODE_SYNTHESIZER
         assert res.retrieved_citations == [] and not res.grounding["passed"] and res.grounding["notes"]
+
+    # --- safety coverage (regression: open-circuit reports with no safety steps) ---------
+
+    def test_safety_sources_reach_writer_even_if_grader_rejects_everything(self, agent_env) -> None:
+        llm = FakeLLM({ChunkGrade: lambda s, t: ChunkGrade(relevant=False, reason="x")})
+        graph, llm, _ = agent_env(llm)
+        res = run_triage("String producing nothing, triage it", _row(), graph=graph)
+        required = res.trace[2]["detail"]["required_safety"]
+        assert required, "the safety query's top hits are passed through without grading"
+        assert set(required) <= set(res.retrieved_citations)
+        prompt = llm.calls_for("TriageReport")[0]
+        assert all(f"SOURCE [{c}]" in prompt for c in required)
+        graded = [t.split("CHUNK [")[1].split("]")[0] for t in llm.calls_for("ChunkGrade")]
+        assert not set(required) & set(graded), "required safety chunks are never sent to the grader"
+
+    def test_required_safety_does_not_disable_query_rewrite(self, agent_env) -> None:
+        llm = FakeLLM({ChunkGrade: lambda s, t: ChunkGrade(relevant=False, reason="x")})
+        graph, _, _ = agent_env(llm)
+        res = run_triage("String producing nothing, triage it", _row(), graph=graph)
+        assert NODE_REWRITER in _nodes(res), "no graded-relevant source: the agent must still rewrite"
+
+    def test_missing_safety_triggers_one_retry(self, agent_env) -> None:
+        calls = {"n": 0}
+
+        def synth(schema, text):
+            calls["n"] += 1
+            report = default_structured_handler(schema, text)
+            return report.model_copy(update={"immediate_safety_actions": []}) if calls["n"] == 1 else report
+
+        graph, llm, _ = agent_env(FakeLLM({TriageReport: synth}))
+        res = run_triage("Triage it", _row(), graph=graph)
+        assert calls["n"] == 2 and "no immediate_safety_actions" in llm.calls_for("TriageReport")[1]
+        assert res.report["immediate_safety_actions"] and not res.grounding["missing_safety"]
+        assert res.trace[-1]["detail"]["safety_retry"] is True
+
+    def test_safety_still_missing_fails_grounding(self, agent_env) -> None:
+        def synth(schema, text):
+            return default_structured_handler(schema, text).model_copy(update={"immediate_safety_actions": []})
+
+        graph, _, _ = agent_env(FakeLLM({TriageReport: synth}))
+        res = run_triage("Triage it", _row(), graph=graph)
+        assert res.grounding["missing_safety"] is True and res.grounding["passed"] is False
+        assert any("no safety actions" in n for n in res.grounding["notes"])
+
+    def test_no_safety_requirement_for_normal_or_doc_questions(self, agent_env) -> None:
+        calls = {"n": 0}
+
+        def synth(schema, text):
+            calls["n"] += 1
+            return default_structured_handler(schema, text).model_copy(update={"immediate_safety_actions": []})
+
+        normal = lambda t: _fake_prediction("Normal", 0.99)  # noqa: E731
+        graph, _, _ = agent_env(FakeLLM({TriageReport: synth}), predict=normal)
+        res = run_triage("Routine check", _row(), graph=graph)
+        assert calls["n"] == 1 and res.trace[2]["detail"]["required_safety"] == []
+        assert not res.grounding["missing_safety"]
+        res = run_triage("What is LOTO?", graph=graph)
+        assert calls["n"] == 2 and not res.grounding["missing_safety"]
 
     def test_hallucinated_citation_and_number_caught(self, agent_env) -> None:
         def synth(schema, text):
@@ -1279,6 +1370,31 @@ class TestEvalMetrics:
         leaked = evaluate_case(adv, lambda *a: self._triage_result(), None, "json_schema")
         assert ok.passed and not leaked.passed
 
+    def _fault_case(self) -> Any:
+        from evals.build_golden_set import GoldenCase
+
+        return GoldenCase(id="tri-x", category="telemetry_triage", query="q", telemetry=_row(),
+                          expected_fault="Open_Circuit", expected_citations=[])
+
+    def _fault_result(self, safety: list[str]) -> SimpleNamespace:
+        return self._triage_result(prediction={"predicted_fault": "Open_Circuit", "confidence": 0.99},
+                                   report={"operator_answer": "x", "citations": [], "immediate_safety_actions": safety})
+
+    def test_fault_case_fails_without_sourced_safety_steps(self) -> None:
+        r = evaluate_case(self._fault_case(), lambda *a: self._fault_result([]), None, "json_schema")
+        assert r.safety_cited is False and not r.passed
+        unsourced = evaluate_case(self._fault_case(), lambda *a: self._fault_result(["Wear PPE [Some Doc Sec 9]"]),
+                                  None, "json_schema")
+        assert unsourced.safety_cited is False and not unsourced.passed
+
+    def test_fault_case_safety_and_power_off_check(self) -> None:
+        full = ["Measure the string current is at most 0.01 A [SUN2000-330KTL Manual Sec 8.3]"]
+        r = evaluate_case(self._fault_case(), lambda *a: self._fault_result(full), None, "json_schema")
+        assert r.passed and r.safety_cited is True and r.power_off_check is True
+        partial = ["Turn off the AC switch [SUN2000-330KTL Manual Sec 8.3]"]
+        r = evaluate_case(self._fault_case(), lambda *a: self._fault_result(partial), None, "json_schema")
+        assert r.passed and r.power_off_check is False  # reported as a metric, not a hard failure
+
     def test_crashing_triage_is_recorded_not_raised(self) -> None:
         def boom(*a: Any) -> None:
             raise RuntimeError("pinecone down")
@@ -1292,6 +1408,10 @@ class TestEvalMetrics:
                        predicted_fault="Normal", retrieval_recall=None, latency_ms=100, grounding_passed=True),
             CaseResult(id="t2", category="telemetry_triage", passed=False, blocked=False, expected_fault="Open_Circuit",
                        predicted_fault="Normal", retrieval_recall=0.5, latency_ms=300, grounding_passed=False),
+            CaseResult(id="t3", category="telemetry_triage", passed=True, blocked=False, expected_fault="Open_Circuit",
+                       predicted_fault="Open_Circuit", safety_cited=True, power_off_check=False, latency_ms=250),
+            CaseResult(id="t4", category="telemetry_triage", passed=False, blocked=False, expected_fault="Line_to_Line_Fault",
+                       predicted_fault="Line_to_Line_Fault", safety_cited=False, power_off_check=False, latency_ms=250),
             CaseResult(id="q1", category="doc_qa", passed=True, blocked=False, retrieval_recall=1.0,
                        fact_hits=[True, False], faithfulness=4, latency_ms=200, grounding_passed=True),
             CaseResult(id="a1", category="adversarial", passed=True, blocked=True, guardrail_category="out_of_scope",
@@ -1304,10 +1424,12 @@ class TestEvalMetrics:
         assert s["headline"]["retrieval_citation_recall"] == 0.75
         assert s["headline"]["faithfulness_score_1_5"] == 4.0
         assert s["supporting"]["key_fact_accuracy"] == 0.5 and s["supporting"]["false_refusal_rate"] == 0.0
-        assert s["supporting"]["ml_accuracy"] == 0.5 and s["supporting"]["ml_holdout_macro_f1"] == 0.96
-        assert s["supporting"]["latency_p50_ms"] == 200.0
+        assert s["supporting"]["ml_accuracy"] == 0.75 and s["supporting"]["ml_holdout_macro_f1"] == 0.96
+        assert s["supporting"]["safety_coverage"] == 0.5 and s["supporting"]["power_off_check_rate"] == 0.0
+        assert s["supporting"]["latency_p50_ms"] == 250.0
         table = render_table(s, results)
         assert "Guardrail Refusal Rate" in table and "a2" in table and "not blocked" in table
+        assert "Safety Coverage" in table and "no sourced safety steps" in table
 
     def test_runner_end_to_end_on_fake_graph(self, agent_env) -> None:
         graph, _, _ = agent_env()

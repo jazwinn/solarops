@@ -67,6 +67,9 @@ class GroundingResult(BaseModel):
     uncited_statements: list[str] = Field(
         default_factory=list, description="Safety actions / steps that carry no source tag."
     )
+    missing_safety: bool = Field(
+        default=False, description="A diagnosed fault needing field work came back with no safety actions."
+    )
     mode: Literal["flag", "strip"] = "flag"
     notes: list[str] = Field(default_factory=list)
 
@@ -97,6 +100,7 @@ class TriageState(TypedDict, total=False):
     candidates: list[dict[str, Any]]  # RetrievedChunk dumps awaiting grading
     graded_ids: list[str]  # chunk ids already graded (never re-graded)
     relevant_chunks: list[dict[str, Any]]
+    safety_citations: list[str]  # required safety sources, passed to the writer without grading
 
     # --- synthesis + output guardrail ---
     report: dict[str, Any] | None  # TriageReport.model_dump() after grounding

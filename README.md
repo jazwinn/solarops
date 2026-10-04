@@ -44,7 +44,9 @@ knowledge base: 530 chunks from 7 LONGi / Huawei documents.
 | False Refusal Rate | 0 % (0/22) | Legitimate requests wrongly blocked |
 | Key-Fact Accuracy | 100 % | Doc-QA answers contain the documents' values ("30 °C", "0.01 A", "0.55"…) |
 | Grounding Pass Rate | 95.5 % | Reports that pass the output guardrail unmodified |
-| Latency p50 / p95 | 7.2 s / 12.5 s | Full `/triage` (4–5 LLM calls); `/predict-fault` is 25–37 ms warm |
+| **Safety Coverage** | **100 %** (9/9) | Fault reports whose first steps are sourced safety / power-off steps |
+| Power-off check kept | 100 % (4/4) | Open-circuit and line-to-line reports keep the manual's 0.01 A clamp-meter check |
+| Latency p50 / p95 | 9.3 s / 14.0 s | Full `/triage` (4–6 LLM calls); `/predict-fault` is 25–37 ms warm |
 
 The supporting rows matter: a guardrail that refuses everything scores 100 % refusal, so the
 false refusal rate is reported next to it. **Known failure:** one mild hotspot is classified
@@ -118,7 +120,7 @@ stateDiagram-v2
 | `input_guardrail` | Deterministic rules first (prompt injection; *how-to* requests to defeat protective devices), then an LLM classifier. **Blocks the request if the classifier errors.** |
 | `telemetry_diagnoser` | Validates telemetry and runs the classifier and SHAP. If it fails, the agent continues with documentation only and records the error. |
 | `rag_retriever` | Builds targeted queries from the question, predicted fault and SHAP drivers: the question itself, the fault's Huawei alarm / LONGi procedure, the power-off procedure, and warranty terms. Runs them concurrently, filtered to the string's inverter model, and interleaves their results so no single query fills the candidate list. |
-| `grade_chunks` | One structured LLM call per chunk decides relevance. A chunk is never re-graded. |
+| `grade_chunks` | One structured LLM call per chunk decides relevance. A chunk is never re-graded. For a diagnosed fault, the top power-off / safety sections skip grading: safety context is policy, not a relevance judgement. |
 | `rewrite_query` | Writes a sharper query when fewer than 2 chunks are relevant (one retry). |
 | `synthesizer_and_output_guardrail` | Generates the structured report, then **programmatically** checks citations and numbers (below). |
 
@@ -133,6 +135,9 @@ No LLM is involved, so the check is deterministic and free:
   in the text of the section it cites, or in the telemetry / derived features / model
   outputs. Anything else is flagged `[UNVERIFIED: …]`, or dropped with `GROUNDING_MODE=strip`.
 - **Uncited actions:** a safety action or troubleshooting step with no source is flagged.
+- **Missing safety:** a fault report with no safety actions gets one rewrite naming the safety
+  sources; if it still has none it is marked `missing_safety` and fails grounding (the
+  console then warns the reader not to touch cables or connectors).
 
 ---
 
@@ -296,8 +301,8 @@ curl -s localhost:8000/triage -H "Content-Type: application/json" \
   calibration and a low-margin "inspect anyway" path are the obvious next steps.
 - **Small golden set.** Thirty cases catch regressions; they do not give tight confidence
   intervals. The holdout F1 is reported alongside for scale.
-- **Latency.** About 7 s per triage, mostly report generation. Streaming the response
-  would improve perceived latency.
+- **Latency.** About 9 s per triage, mostly report generation; the full step-by-step safety
+  procedures added about 2 s. Streaming the response would improve perceived latency.
 - **PDF tables are flattened.** Text extraction loses table layout: the warranty's
   model-to-term tables read as runs of model numbers, and the manuals' Technical
   Specifications chapters are skipped. Prose procedures and alarm entries come through cleanly.

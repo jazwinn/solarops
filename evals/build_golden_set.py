@@ -76,6 +76,18 @@ POWER_OFF_BY_MODEL: dict[str, str] = {
 }
 
 
+# Sections that count as a safety source for a fault report's immediate_safety_actions.
+SAFETY_SOURCES: frozenset[str] = frozenset({
+    *POWER_OFF_BY_MODEL.values(),
+    "LONGi Maintenance Manual Sec 1.3.1",  # electrical safety of PV modules
+    "LONGi Maintenance Manual Sec 1.3.2",  # operational safety
+    "LONGi Module User Manual Sec 4.2",    # electrical safety
+})
+# Faults where the report must keep the manual's clamp-meter check before unplugging.
+POWER_OFF_CHECK_FAULTS: frozenset[str] = frozenset({"Open_Circuit", "Line_to_Line_Fault"})
+POWER_OFF_CHECK_FACT: tuple[str, ...] = ("0.01 A", "0.01A")
+
+
 def fault_expected_citations(fault: str, inverter_model: str) -> list[str]:
     """Sections a correct triage of this fault on this inverter model must retrieve."""
     power_off = POWER_OFF_BY_MODEL[inverter_model]

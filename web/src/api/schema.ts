@@ -135,6 +135,12 @@ export interface components {
          */
         GroundingResult: {
             /**
+             * Missing Safety
+             * @description A diagnosed fault needing field work came back with no safety actions.
+             * @default false
+             */
+            missing_safety: boolean;
+            /**
              * Mode
              * @default flag
              * @enum {string}

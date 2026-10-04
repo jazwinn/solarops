@@ -114,6 +114,33 @@ def _restrict(wanted: list[str] | None, allowed: list[str] | None) -> list[str] 
     return both or False
 
 
+SAFETY_QUERY = (
+    "power-off for maintenance: measure PV string current with a clamp meter, turn off DC switches, "
+    "PPE, safety before touching modules or connectors"
+)
+REQUIRED_SAFETY_CHUNKS = 2  # top hits of the safety query always reach the report writer
+
+
+def needs_field_work(prediction: dict[str, Any] | None) -> bool:
+    """A diagnosed fault that someone must fix on site, so the report must open with safety steps."""
+    return bool(prediction) and prediction["predicted_fault"] != "Normal"  # type: ignore[index]
+
+
+def take_required(hits: list[RetrievedChunk], exclude: set[str], n: int = REQUIRED_SAFETY_CHUNKS) -> list[RetrievedChunk]:
+    """Top `n` distinct hits of a required query (skipping already-used chunks and verbatim copies)."""
+    chosen: list[RetrievedChunk] = []
+    bodies: set[str] = set()
+    for h in sorted(hits, key=lambda h: h.score, reverse=True):
+        body = _body_key(h.text)
+        if h.chunk_id in exclude or body in bodies:
+            continue
+        chosen.append(h)
+        bodies.add(body)
+        if len(chosen) >= n:
+            break
+    return chosen
+
+
 def build_search_plan(query: str, prediction: dict[str, Any] | None, doc_types: list[str] | None) -> list[dict[str, Any]]:
     """Targeted queries: the question itself + fault-specific troubleshooting, safety and warranty lookups."""
     fault = prediction["predicted_fault"] if prediction else None
@@ -125,25 +152,26 @@ def build_search_plan(query: str, prediction: dict[str, Any] | None, doc_types: 
         if not d["feature"].startswith("inv__")
     )
 
-    candidates: list[tuple[str, list[str] | None]] = []
+    # (query, doc types, required). A required query's top results skip the candidate
+    # cap and the relevance grader: safety context is policy, not a relevance judgement.
+    candidates: list[tuple[str, list[str] | None, bool]] = []
     base = " ".join(p for p in (query.strip(), fault.replace("_", " ") if fault else "", keywords) if p)
-    candidates.append((base, None))
-    if fault and fault != "Normal":
+    candidates.append((base, None, False))
+    if needs_field_work(prediction):
         candidates.append(
-            (f"{fault.replace('_', ' ')} troubleshooting {keywords} {drivers}", FAULT_DOC_TYPES.get(fault, ["inverter"]))
+            (f"{fault.replace('_', ' ')} troubleshooting {keywords} {drivers}",  # type: ignore[union-attr]
+             FAULT_DOC_TYPES.get(fault or "", ["inverter"]), False)
         )
-        candidates.append(
-            ("power-off for maintenance: measure PV string current with a clamp meter, turn off DC switches, "
-             "PPE, safety before touching modules or connectors", ["inverter", "module"])
-        )
+        candidates.append((SAFETY_QUERY, ["inverter", "module"], True))
     if (fault in WARRANTY_RELEVANT) or "warrant" in query.lower() or "rma" in query.lower():
-        candidates.append((f"limited warranty performance warranty claim procedure liability exemptions {keywords}", ["warranty"]))
+        candidates.append((f"limited warranty performance warranty claim procedure liability exemptions {keywords}",
+                           ["warranty"], False))
 
     plan: list[dict[str, Any]] = []
-    for q, wanted in candidates:
+    for q, wanted, required in candidates:
         types = _restrict(wanted, doc_types)
         if types is not False and q.strip():
-            plan.append({"query": " ".join(q.split()), "doc_types": types})
+            plan.append({"query": " ".join(q.split()), "doc_types": types, "required": required})
     return plan
 
 
@@ -273,10 +301,13 @@ Hard rules:
 3. Every number with a unit (temperatures, voltages, resistances, percentages, times)
    must be copied from a SOURCE or from the telemetry/diagnosis. Never estimate or invent one.
 4. If the sources do not cover something, say so explicitly instead of guessing.
-5. Safety first: immediate_safety_actions holds every isolation, lockout-tagout, PPE and
-   "isolate within N hours" step that must happen before anyone touches the equipment.
-   Never put those steps in troubleshooting_steps. Leave it empty only when the diagnosis
-   is Normal or the question involves no field work.
+5. Safety first: immediate_safety_actions holds every isolation, power-off, lockout-tagout,
+   PPE and "isolate within N hours" step that must happen before anyone touches the
+   equipment. Reproduce the source's procedure step by step and in order, keeping every
+   measurement, threshold and waiting time it gives; do not summarise or drop steps.
+   Never put those steps in troubleshooting_steps. For any diagnosed fault other than
+   Normal, immediate_safety_actions must not be empty. Leave it empty only when the
+   diagnosis is Normal or the question involves no field work.
 6. diagnosis_summary must state the predicted fault, the ML confidence and what the top SHAP
    drivers indicate physically. If confidence is below 0.60, recommend field verification
    before acting on the prediction.
@@ -332,18 +363,32 @@ def build_graph(deps: AgentDeps) -> Any:
         with ThreadPoolExecutor(max_workers=min(4, len(plan)) or 1) as pool:
             futures = [pool.submit(search, item) for item in plan]
         per_query: list[list[RetrievedChunk]] = []
-        for fut in futures:
+        required: list[RetrievedChunk] = []
+        for item, fut in zip(plan, futures):
             try:
-                per_query.append(fut.result())
+                hits = fut.result()
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"retrieval_failed: {type(exc).__name__}: {exc}")
-        candidates = select_candidates(per_query, graded, s.rag_max_candidates)
+                continue
+            if item.get("required"):
+                required += take_required(hits, graded | {c.chunk_id for c in required})
+            else:
+                per_query.append(hits)
+        required_ids = {c.chunk_id for c in required}
+        candidates = select_candidates(per_query, graded | required_ids, s.rag_max_candidates)
         return {
             "candidates": [c.model_dump() for c in candidates],
+            # Required safety chunks are relevant by policy: straight to the writer, never graded out.
+            "relevant_chunks": state.get("relevant_chunks", []) + [c.model_dump() for c in required],
+            "safety_citations": list(dict.fromkeys(
+                state.get("safety_citations", []) + [c.source_citation for c in required])),
+            "graded_ids": state.get("graded_ids", []) + sorted(required_ids),
             "retrieval_attempts": attempts + 1,
             "search_queries": state.get("search_queries", []) + [p["query"] for p in plan],
             "errors": errors,
-            "_detail": {"attempt": attempts + 1, "queries": len(plan), "candidates": [c.source_citation for c in candidates]},
+            "_detail": {"attempt": attempts + 1, "queries": len(plan),
+                        "required_safety": [c.source_citation for c in required],
+                        "candidates": [c.source_citation for c in candidates]},
         }
 
     def grade_chunks(state: TriageState) -> dict[str, Any]:
@@ -377,7 +422,11 @@ def build_graph(deps: AgentDeps) -> Any:
         }
 
     def route_after_grading(state: TriageState) -> str:
-        enough = len(state.get("relevant_chunks", [])) >= s.rag_min_relevant_chunks
+        # Required safety chunks are always present, so they must not satisfy the "enough
+        # relevant sources" test: that would switch off query rewriting for every fault.
+        safety = set(state.get("safety_citations", []))
+        graded_relevant = [c for c in state.get("relevant_chunks", []) if c["source_citation"] not in safety]
+        enough = len(graded_relevant) >= s.rag_min_relevant_chunks
         out_of_retries = state.get("retrieval_attempts", 0) >= s.rag_max_retrieval_attempts
         return NODE_SYNTHESIZER if enough or out_of_retries else NODE_REWRITER
 
@@ -396,7 +445,7 @@ def build_graph(deps: AgentDeps) -> Any:
             fault = (state.get("prediction") or {}).get("predicted_fault", "")
             new_query = f"{state.get('query', '')} {FAULT_KEYWORDS.get(fault, '')} procedure safety".strip()
             errors = [f"rewrite_failed: {type(exc).__name__}"]
-        return {"search_plan": [{"query": new_query, "doc_types": state.get("doc_types")}], "errors": errors,
+        return {"search_plan": [{"query": new_query, "doc_types": state.get("doc_types"), "required": False}], "errors": errors,
                 "_detail": {"rewritten_query": new_query}}
 
     def synthesizer_and_output_guardrail(state: TriageState) -> dict[str, Any]:
@@ -411,21 +460,35 @@ def build_graph(deps: AgentDeps) -> Any:
             f"SOURCES:\n{_format_sources(relevant)}"
         )
         errors: list[str] = []
+        requires_safety = needs_field_work(prediction)
+        writer = deps.llm.with_structured_output(TriageReport, method=s.llm_structured_method)
+        messages = [SystemMessage(content=SYNTHESIZER_PROMPT), HumanMessage(content=user)]
+        safety_retry = False
         try:
-            draft: TriageReport = deps.llm.with_structured_output(TriageReport, method=s.llm_structured_method).invoke(
-                [SystemMessage(content=SYNTHESIZER_PROMPT), HumanMessage(content=user)]
-            )
+            draft: TriageReport = writer.invoke(messages)
+            # Self-correction: a fault report without safety steps is unacceptable, so ask once more,
+            # naming the safety sources the writer was given.
+            if requires_safety and not draft.immediate_safety_actions:
+                safety_retry = True
+                cites = state.get("safety_citations") or [c["source_citation"] for c in relevant]
+                draft = writer.invoke(messages + [HumanMessage(content=(
+                    "Your report has no immediate_safety_actions, but this fault needs field work. Rewrite the "
+                    "whole report. immediate_safety_actions must reproduce, step by step, the safety and "
+                    f"power-off procedure from these SOURCES: {', '.join(cites)}."
+                ))])
         except Exception as exc:  # noqa: BLE001 - never return nothing to a field operator
             errors.append(f"synthesis_failed: {type(exc).__name__}: {exc}")
             draft = _fallback_report(prediction)
-        report, grounding = ground_report(draft, relevant, telemetry, prediction, mode=s.grounding_mode)
+        report, grounding = ground_report(draft, relevant, telemetry, prediction, mode=s.grounding_mode,
+                                          require_safety=requires_safety)
         return {
             "report": report.model_dump(),
             "grounding": grounding.model_dump(),
             "errors": errors,
             "_detail": {"grounding_passed": grounding.passed, "citations": grounding.valid_citations,
                         "removed_citations": grounding.removed_citations,
-                        "unsupported_numbers": grounding.unsupported_numbers},
+                        "unsupported_numbers": grounding.unsupported_numbers,
+                        "safety_retry": safety_retry, "missing_safety": grounding.missing_safety},
         }
 
     graph = StateGraph(TriageState)
