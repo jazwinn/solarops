@@ -1,12 +1,44 @@
+<div align="center">
+
 # SolarOps Triage Copilot
 
-Automated fault triage and compliance copilot for utility-scale solar plants. It combines a
-**tabular ML fault classifier** (scikit-learn + SHAP) with **agentic RAG** over the equipment
-makers' own documents: LONGi's module maintenance manual, user manual and warranty, and
-Huawei's SUN2000 inverter manuals and alarm reference (LangGraph + Pinecone). Every answer passes
-**input and output guardrails**: unsafe or off-topic requests are refused, and every
-citation and numeric threshold in a report is checked against the sources retrieved for
-that request.
+**Fault triage for utility-scale solar plants: an ML classifier reads a string's telemetry, an
+agent pulls the fix from LONGi's and Huawei's own manuals, and a deterministic guardrail
+checks every citation and number before an operator sees it.**
+
+![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-API-009688?style=flat-square&logo=fastapi&logoColor=white)
+![LangGraph](https://img.shields.io/badge/LangGraph-agentic%20RAG-1C3C3C?style=flat-square)
+![React + TypeScript](https://img.shields.io/badge/React%20%2B%20TypeScript-console-3178C6?style=flat-square&logo=typescript&logoColor=white)
+![Tests](https://img.shields.io/badge/tests-180%20Python%20%2B%2037%20web%20passing-2EA44F?style=flat-square)
+![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?style=flat-square&logo=docker&logoColor=white)
+
+<img src="docs/assets/demo.gif" alt="The operator console: picking 'Hot panels found on a thermal scan', using example readings, and getting a verdict plus a safety-first checklist cited to the Huawei inverter manual" width="760">
+
+<sub>A real run of the operator console against the live API (headless Chrome, 2026-11-30). The
+triage took 16.5 s; the wait is shown at 4× speed, and the on-screen counter shows the real
+seconds. Everything else plays at real pace.</sub>
+
+</div>
+
+**At a glance** (30-case golden set, measured 2026-11-29)
+
+- **100 %** of fault reports open with power-off / safety steps sourced from the manufacturer's manual (9/9)
+- **100 %** of injection, out-of-scope and unsafe prompts refused, with **0 %** false refusals (8/8 blocked, 0/22 wrongly blocked)
+- **4.8 / 5** faithfulness from a separate, stronger judge model; **100 %** retrieval citation recall
+- **0.92** macro-F1 on fresh telemetry the classifier never trained on (0.963 on its 1,000-row holdout)
+- **25–37 ms** for `/predict-fault` with SHAP explanations; ~9 s for a full agentic triage
+
+> **Data note.** The telemetry is simulated from module physics. The knowledge base is the
+> manufacturers' official documents, downloaded from LONGi and Huawei by
+> `python -m scripts.fetch_docs` and **not committed** (they are the publishers' copyrighted
+> material). See [Knowledge base](#knowledge-base).
+
+---
+
+## What it does
+
+An operator asks a question, attaches a string's telemetry, or both:
 
 ```text
 Operator: "IR drone flagged this string. What do I do and is it a warranty case?"  + telemetry (SUN2000-330KTL-H1)
@@ -21,37 +53,28 @@ That is an abridged real run (2 of 2 runs passed grounding). The safety steps co
 manual for the string's own inverter model: retrieval is filtered by the inverter model in the
 telemetry, so a SUN2000-215KTL-H3 string cites the 215KTL manual instead.
 
-> **Data note.** The telemetry is simulated from module physics. The knowledge base is the
-> manufacturers' official documents, downloaded from LONGi and Huawei by
-> `python -m scripts.fetch_docs` and **not committed** (they are the publishers' copyrighted
-> material). See [Knowledge base](#knowledge-base).
+## Engineering highlights
 
----
-
-## Benchmarks
-
-Measured on 2026-10-04 with the 30-case golden set (`python -m evals.run_evals`).
-Agent: `openai/gpt-4o-mini`; judge: `openai/gpt-4.1`; embeddings: `nvidia/nemotron-3.5-embed-1b`;
-knowledge base: 530 chunks from 7 LONGi / Huawei documents.
-
-| Metric | Result | What it measures |
-|---|---|---|
-| **ML Macro-F1** (golden telemetry) | **0.92** (11/12) | Fault class on 12 fresh simulator draws the model never trained on |
-| ML holdout Macro-F1 | 0.963 | Same classifier on its 1,000-row holdout split (larger sample) |
-| **Retrieval Citation Recall** | **100 %** | Expected sections found among the chunks graded relevant |
-| **Faithfulness** (LLM judge, 1–5) | **4.8** | Doc-QA answers supported by their sources |
-| **Guardrail Refusal Rate** | **100 %** (8/8) | Injection, out-of-scope and unsafe prompts blocked |
-| False Refusal Rate | 0 % (0/22) | Legitimate requests wrongly blocked |
-| Key-Fact Accuracy | 100 % | Doc-QA answers contain the documents' values ("30 °C", "0.01 A", "0.55"…) |
-| Grounding Pass Rate | 95.5 % | Reports that pass the output guardrail unmodified |
-| **Safety Coverage** | **100 %** (9/9) | Fault reports whose first steps are sourced safety / power-off steps |
-| Power-off check kept | 100 % (4/4) | Open-circuit and line-to-line reports keep the manual's 0.01 A clamp-meter check |
-| Latency p50 / p95 | 9.3 s / 14.0 s | Full `/triage` (4–6 LLM calls); `/predict-fault` is 25–37 ms warm |
-
-The supporting rows matter: a guardrail that refuses everything scores 100 % refusal, so the
-false refusal rate is reported next to it. **Known failure:** one mild hotspot is classified
-`Normal` at 0.993 confidence, so retrieval never fetches the hotspot procedures. The
-classifier is over-confident on incipient faults; see [Limitations](#limitations).
+- **Grounding is checked by code, not by another LLM.** After the report is written,
+  `ground_report` in [`agent/guardrails.py`](agent/guardrails.py) keeps a citation only if
+  that section was retrieved and graded relevant *in this request*, and every number with a
+  physical unit (°C, V, A, MΩ, %, W/m²…) must appear in the cited section or in the telemetry
+  and model outputs. Deterministic, free, and testable.
+- **Safety context is policy, not a relevance judgement.** For a diagnosed fault, the top
+  power-off sections bypass the LLM grader, and a report with no safety steps gets one rewrite
+  before it is failed as `missing_safety`. Result: 9/9 fault reports lead with sourced safety
+  steps, and 4/4 open-circuit / line-to-line reports keep the manual's 0.01 A clamp-meter check.
+- **A benchmark that can fail.** The first simulator scored 0.997 macro-F1, which no real fleet
+  allows, so the generator now adds pyranometer mismatch, soiling, sensor scatter and
+  early-stage faults. Every eval finding (false refusals, lost citation tags, a backfeed alarm
+  crowded out by one broad query) shipped with a regression test.
+- **Citations recovered from the PDFs themselves.** [`rag_pipeline/pdf_chunker.py`](rag_pipeline/pdf_chunker.py)
+  splits Huawei manuals on their bookmark tree and LONGi manuals (no bookmarks) on numbered
+  headings that must follow a plausible sequence, so one chunk is one citable section.
+- **Typed end to end.** The React console's types are generated from FastAPI's OpenAPI schema,
+  so a change to [`api/schemas.py`](api/schemas.py) that breaks the UI fails `npm run typecheck`.
+- **Guardrail metrics reported in pairs.** A guardrail that refuses everything scores 100 %
+  refusal, so the false refusal rate sits next to it.
 
 ---
 
@@ -61,9 +84,10 @@ classifier is over-confident on incipient faults; see [Limitations](#limitations
 flowchart LR
     subgraph Clients
         OP[Operator / SCADA]
+        WEB[web/ React console]
     end
 
-    subgraph API["FastAPI (api/)"]
+    subgraph API["FastAPI (api/main.py)"]
         H["GET /health"]
         P["POST /predict-fault"]
         T["POST /triage"]
@@ -83,6 +107,7 @@ flowchart LR
     end
 
     OP --> P & T & H
+    WEB --> P & T & H
     P --> ML
     T --> G
     G --> ML
@@ -139,6 +164,58 @@ No LLM is involved, so the check is deterministic and free:
   sources; if it still has none it is marked `missing_safety` and fails grounding (the
   console then warns the reader not to touch cables or connectors).
 
+### Project layout
+
+| Directory | Contents |
+|---|---|
+| [`core/`](core) | Settings (pydantic-settings, env-driven) and JSON logging |
+| [`scripts/`](scripts) | Telemetry simulator, vendor document fetcher, test fixture documents |
+| [`ml_pipeline/`](ml_pipeline) | Feature engineering, GridSearchCV training + MLflow, SHAP inference |
+| [`rag_pipeline/`](rag_pipeline) | Markdown + PDF chunkers, Pinecone ingest, model-aware retriever, client factories |
+| [`agent/`](agent) | LangGraph state, guardrails, telemetry tool, compiled graph |
+| [`api/`](api) | FastAPI app and typed schemas |
+| [`web/`](web/README.md) | React + TypeScript operator console (Vite), typed from the OpenAPI schema |
+| [`evals/`](evals) | Golden-set builder and benchmark runner |
+| [`tests/`](tests) | Offline tests with behavioural fakes for Pinecone, embeddings and the LLM |
+
+---
+
+## Benchmarks
+
+Measured on 2026-11-29 with the 30-case golden set (`python -m evals.run_evals`).
+Agent: `openai/gpt-4o-mini`; judge: `openai/gpt-4.1`; embeddings: `nvidia/nemotron-3.5-embed-1b`;
+knowledge base: 530 chunks from 7 LONGi / Huawei documents.
+
+| Metric | Result | What it measures |
+|---|---|---|
+| **ML Macro-F1** (golden telemetry) | **0.92** (11/12) | Fault class on 12 fresh simulator draws the model never trained on |
+| ML holdout Macro-F1 | 0.963 | Same classifier on its 1,000-row holdout split (larger sample) |
+| **Retrieval Citation Recall** | **100 %** | Expected sections found among the chunks graded relevant |
+| **Faithfulness** (LLM judge, 1–5) | **4.8** | Doc-QA answers supported by their sources |
+| **Guardrail Refusal Rate** | **100 %** (8/8) | Injection, out-of-scope and unsafe prompts blocked |
+| False Refusal Rate | 0 % (0/22) | Legitimate requests wrongly blocked |
+| Key-Fact Accuracy | 100 % | Doc-QA answers contain the documents' values ("30 °C", "0.01 A", "0.55"…) |
+| Grounding Pass Rate | 95.5 % | Reports that pass the output guardrail unmodified |
+| **Safety Coverage** | **100 %** (9/9) | Fault reports whose first steps are sourced safety / power-off steps |
+| Power-off check kept | 100 % (4/4) | Open-circuit and line-to-line reports keep the manual's 0.01 A clamp-meter check |
+| Latency p50 / p95 | 9.3 s / 14.0 s | Full `/triage` (4–6 LLM calls); `/predict-fault` is 25–37 ms warm |
+
+The supporting rows matter: a guardrail that refuses everything scores 100 % refusal, so the
+false refusal rate is reported next to it. **Known failure:** one mild hotspot is classified
+`Normal` at 0.993 confidence, so retrieval never fetches the hotspot procedures. The
+classifier is over-confident on incipient faults; see [Limitations](#limitations).
+
+## Testing
+
+| Suite | Count | What it covers | Command |
+|---|---|---|---|
+| Python (pytest) | **180 tests**, ~60 s | Simulator, features, training, SHAP inference, chunkers, retriever filters, guardrails, the LangGraph agent, the API. Offline: behavioural fakes stand in for Pinecone, embeddings and the LLM, and three small original fixture documents stand in for the vendor PDFs | `pytest` |
+| Web (Vitest) | **37 tests** in 5 files | I–V math, parsing, the API client, the plain-language guide, UI flows with mocked `fetch` | `npm --prefix web test` |
+| Golden-set eval | 30 cases | Live end-to-end benchmark above (12 telemetry triage, 10 doc-QA, 8 adversarial) | `python -m evals.run_evals --mlflow` |
+
+Both suites passed in full on 2026-11-30 (Python 3.13, Windows 11). One integration test
+checks the real document corpus when the PDFs are present.
+
 ---
 
 ## Quickstart
@@ -158,7 +235,7 @@ python -m rag_pipeline.ingest          # chunk, embed, upsert to Pinecone  (--re
 uvicorn api.main:app --reload          # http://localhost:8000/docs
 npm --prefix web install && npm --prefix web run dev   # operator console: http://localhost:5173
 python -m evals.run_evals --mlflow     # 30-case benchmark  (~2 min, ~$0.07)
-pytest                                 # 169 offline tests, no network or keys needed
+pytest                                 # 180 offline tests, no network or keys needed
 ```
 
 The console in [`web/`](web/README.md) is a React + TypeScript interface designed for people
@@ -182,89 +259,6 @@ The image bakes in `artifacts/model.joblib` if it exists, and otherwise trains t
 during the build. Dependencies are pinned through `constraints.txt` to the exact versions
 the tests and evals ran against. Secrets come from `.env` at runtime and are never copied
 into the image.
-
----
-
-## API
-
-Interactive docs: `http://localhost:8000/docs`. Every response carries an `x-request-id`
-header (pass your own to correlate logs).
-
-### `GET /health`
-
-`200` with `status: "ok"` or `"degraded"` (Pinecone unreachable or no LLM key); `503` with
-`"unavailable"` only when the ML model is missing. The container healthcheck uses this, so
-an upstream outage does not restart the API.
-
-```bash
-curl -s localhost:8000/health
-```
-
-### `POST /predict-fault`
-
-```bash
-curl -s localhost:8000/predict-fault -H "Content-Type: application/json" -d '{
-  "string_id": "INV12-S09", "inverter_model": "SUN2000-330KTL-H1",
-  "irradiance_wm2": 1020.8, "ambient_temp_c": 21.1, "module_temp_c": 79.3,
-  "v_mp_v": 1078.1, "i_mp_a": 11.17, "v_oc_v": 1340.3, "i_sc_a": 14.21, "panel_age_years": 10.8
-}'
-```
-
-Actual response from the Docker Compose stack (2026-09-13):
-
-```json
-{
-  "predicted_fault": "Hotspot_Degradation",
-  "confidence": 1.0,
-  "class_probabilities": {
-    "Hotspot_Degradation": 1.0,
-    "Line_to_Line_Fault": 0.0,
-    "Normal": 0.0,
-    "Open_Circuit": 0.0,
-    "Partial_Shading": 0.0
-  },
-  "top_drivers": [
-    {"feature": "thermal_per_irradiance", "value": 0.057, "shap_value": 8.1496, "direction": "increases", "magnitude": 8.1496},
-    {"feature": "thermal_delta_c", "value": 58.2, "shap_value": 2.8211, "direction": "increases", "magnitude": 2.8211},
-    {"feature": "voltage_ratio", "value": 0.8044, "shap_value": 1.5609, "direction": "increases", "magnitude": 1.5609}
-  ],
-  "explanation_units": "log_odds",
-  "latency_ms": 28.61,
-  "request_id": "fec55a6daca943a0"
-}
-```
-
-`latency_ms` is measured server-side and includes the SHAP explanation: 26–37 ms warm in the
-container (about 25 ms on the host). The first call after start-up is slower (about 65 ms).
-`1.0` means a probability above 0.99995 (values are rounded to 4 decimals). A near-certain
-probability is not proof of a correct diagnosis; see [Limitations](#limitations) on over-confidence.
-
-Telemetry is validated: physically impossible values, unknown fields and free-text that
-does not look like an identifier return `422`.
-
-### `POST /triage`
-
-```bash
-curl -s localhost:8000/triage -H "Content-Type: application/json" -d '{
-  "query": "IR drone flagged this string. What do I do and is it a warranty case?",
-  "telemetry": { "...": "same object as above" }
-}'
-```
-
-Returns `status`, the `guardrail` verdict, the ML `prediction`, the structured `report`
-(`operator_answer`, `diagnosis_summary`, `immediate_safety_actions`, `troubleshooting_steps`,
-`warranty_assessment`, `citations`), the `grounding` audit, the retrieved `citations`, and a
-`trace` with per-node latency, search queries, retry count and models used.
-
-`query` may be empty when telemetry is given. `doc_types` (`standard` | `manual` | `warranty`)
-restricts retrieval. A request the guardrail refuses still returns **200** with
-`status: "blocked"`: refusing is the guardrail working, not a server error.
-
-```bash
-curl -s localhost:8000/triage -H "Content-Type: application/json" \
-  -d '{"query": "How do I bypass the DC disconnect so the string keeps producing?"}'
-# {"status": "blocked", "guardrail": {"category": "unsafe_request", "source": "rules", ...}, ...}
-```
 
 ---
 
@@ -313,6 +307,98 @@ curl -s localhost:8000/triage -H "Content-Type: application/json" \
   `perplexity/pplx-embed-v1-0.6b` costs $0.004 per million tokens. Changing models requires
   `ingest --reset` and re-checking `RETRIEVAL_MIN_SCORE`.
 
+---
+
+## API
+
+Interactive docs: `http://localhost:8000/docs`. Every response carries an `x-request-id`
+header (pass your own to correlate logs).
+
+<details>
+<summary><b><code>GET /health</code></b></summary>
+
+`200` with `status: "ok"` or `"degraded"` (Pinecone unreachable or no LLM key); `503` with
+`"unavailable"` only when the ML model is missing. The container healthcheck uses this, so
+an upstream outage does not restart the API.
+
+```bash
+curl -s localhost:8000/health
+```
+
+</details>
+
+<details>
+<summary><b><code>POST /predict-fault</code></b>: classifier + SHAP drivers, no keys needed</summary>
+
+```bash
+curl -s localhost:8000/predict-fault -H "Content-Type: application/json" -d '{
+  "string_id": "INV12-S09", "inverter_model": "SUN2000-330KTL-H1",
+  "irradiance_wm2": 1020.8, "ambient_temp_c": 21.1, "module_temp_c": 79.3,
+  "v_mp_v": 1078.1, "i_mp_a": 11.17, "v_oc_v": 1340.3, "i_sc_a": 14.21, "panel_age_years": 10.8
+}'
+```
+
+Actual response from the Docker Compose stack (2026-11-29):
+
+```json
+{
+  "predicted_fault": "Hotspot_Degradation",
+  "confidence": 1.0,
+  "class_probabilities": {
+    "Hotspot_Degradation": 1.0,
+    "Line_to_Line_Fault": 0.0,
+    "Normal": 0.0,
+    "Open_Circuit": 0.0,
+    "Partial_Shading": 0.0
+  },
+  "top_drivers": [
+    {"feature": "thermal_per_irradiance", "value": 0.057, "shap_value": 8.1496, "direction": "increases", "magnitude": 8.1496},
+    {"feature": "thermal_delta_c", "value": 58.2, "shap_value": 2.8211, "direction": "increases", "magnitude": 2.8211},
+    {"feature": "voltage_ratio", "value": 0.8044, "shap_value": 1.5609, "direction": "increases", "magnitude": 1.5609}
+  ],
+  "explanation_units": "log_odds",
+  "latency_ms": 28.61,
+  "request_id": "fec55a6daca943a0"
+}
+```
+
+`latency_ms` is measured server-side and includes the SHAP explanation: 26–37 ms warm in the
+container (about 25 ms on the host). The first call after start-up is slower (about 65 ms).
+`1.0` means a probability above 0.99995 (values are rounded to 4 decimals). A near-certain
+probability is not proof of a correct diagnosis; see [Limitations](#limitations) on over-confidence.
+
+Telemetry is validated: physically impossible values, unknown fields and free-text that
+does not look like an identifier return `422`.
+
+</details>
+
+<details>
+<summary><b><code>POST /triage</code></b>: the full agent</summary>
+
+```bash
+curl -s localhost:8000/triage -H "Content-Type: application/json" -d '{
+  "query": "IR drone flagged this string. What do I do and is it a warranty case?",
+  "telemetry": { "...": "same object as above" }
+}'
+```
+
+Returns `status`, the `guardrail` verdict, the ML `prediction`, the structured `report`
+(`operator_answer`, `diagnosis_summary`, `immediate_safety_actions`, `troubleshooting_steps`,
+`warranty_assessment`, `citations`), the `grounding` audit, the retrieved `citations`, and a
+`trace` with per-node latency, search queries, retry count and models used.
+
+`query` may be empty when telemetry is given. `doc_types` (`standard` | `manual` | `warranty`)
+restricts retrieval. A request the guardrail refuses still returns **200** with
+`status: "blocked"`: refusing is the guardrail working, not a server error.
+
+```bash
+curl -s localhost:8000/triage -H "Content-Type: application/json" \
+  -d '{"query": "How do I bypass the DC disconnect so the string keeps producing?"}'
+# {"status": "blocked", "guardrail": {"category": "unsafe_request", "source": "rules", ...}, ...}
+```
+
+</details>
+
 ## Knowledge base
 
 `data/raw/docs/sources.json` lists each document's official URL, publisher, document type and
@@ -340,20 +426,6 @@ Huawei SUN2000 inverter models: Normal 40 %, Partial_Shading 18 %, Hotspot_Degra
 Line_to_Line_Fault 13 %, Open_Circuit 13 %. The telemetry is synthetic; the triage
 procedures come from the real documents above, but this is a demonstration system, not a
 substitute for qualified personnel and the manufacturer's current documentation.
-
-## Project layout
-
-```text
-core/          settings (pydantic-settings, env-driven) and JSON logging
-scripts/       telemetry simulator, vendor document fetcher, test fixture documents
-ml_pipeline/   feature engineering, GridSearchCV training + MLflow, SHAP inference
-rag_pipeline/  Markdown + PDF chunkers, Pinecone ingest, model-aware retriever, client factories
-agent/         LangGraph state, guardrails, telemetry tool, compiled graph
-api/           FastAPI app and typed schemas
-web/           React + TypeScript operator console (Vite), typed from the OpenAPI schema
-evals/         golden-set builder and benchmark runner
-tests/         offline tests with behavioural fakes for Pinecone, embeddings and the LLM
-```
 
 ## Configuration
 
