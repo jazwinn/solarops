@@ -15,13 +15,13 @@ checks every citation and number before an operator sees it.**
 
 <img src="docs/assets/demo.gif" alt="The operator console: picking 'Hot panels found on a thermal scan', using example readings, and getting a verdict plus a safety-first checklist cited to the Huawei inverter manual" width="760">
 
-<sub>A real run of the operator console against the live API (headless Chrome, 2026-11-30). The
+<sub>A real run of the operator console against the live API. The
 triage took 16.5 s; the wait is shown at 4× speed, and the on-screen counter shows the real
 seconds. Everything else plays at real pace.</sub>
 
 </div>
 
-**At a glance** (30-case golden set, measured 2026-11-29)
+**At a glance** (30-case golden set)
 
 - **100 %** of fault reports open with power-off / safety steps sourced from the manufacturer's manual (9/9)
 - **100 %** of injection, out-of-scope and unsafe prompts refused, with **0 %** false refusals (8/8 blocked, 0/22 wrongly blocked)
@@ -182,7 +182,7 @@ No LLM is involved, so the check is deterministic and free:
 
 ## Benchmarks
 
-Measured on 2026-11-29 with the 30-case golden set (`python -m evals.run_evals`).
+Measured with the 30-case golden set (`python -m evals.run_evals`).
 Agent: `openai/gpt-4o-mini`; judge: `openai/gpt-4.1`; embeddings: `nvidia/nemotron-3.5-embed-1b`;
 knowledge base: 530 chunks from 7 LONGi / Huawei documents.
 
@@ -213,7 +213,7 @@ classifier is over-confident on incipient faults; see [Limitations](#limitations
 | Web (Vitest) | **37 tests** in 5 files | I–V math, parsing, the API client, the plain-language guide, UI flows with mocked `fetch` | `npm --prefix web test` |
 | Golden-set eval | 30 cases | Live end-to-end benchmark above (12 telemetry triage, 10 doc-QA, 8 adversarial) | `python -m evals.run_evals --mlflow` |
 
-Both suites passed in full on 2026-11-30 (Python 3.13, Windows 11). One integration test
+Both suites pass in full (Python 3.13, Windows 11). One integration test
 checks the real document corpus when the PDFs are present.
 
 ---
@@ -338,7 +338,7 @@ curl -s localhost:8000/predict-fault -H "Content-Type: application/json" -d '{
 }'
 ```
 
-Actual response from the Docker Compose stack (2026-11-29):
+Actual response from the Docker Compose stack:
 
 ```json
 {
