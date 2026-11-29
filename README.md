@@ -81,49 +81,22 @@ telemetry, so a SUN2000-215KTL-H3 string cites the 215KTL manual instead.
 ## Architecture
 
 ```mermaid
-flowchart LR
-    subgraph Clients
-        OP[Operator / SCADA]
-        WEB[web/ React console]
-    end
-
-    subgraph API["FastAPI (api/main.py)"]
-        H["GET /health"]
-        P["POST /predict-fault"]
-        T["POST /triage"]
-    end
-
-    subgraph ML["ml_pipeline/"]
-        FE[PVFeatureEngineer] --> SC[StandardScaler] --> HGB[HistGradientBoosting]
-        HGB --> SHAP[SHAP TreeExplainer<br/>top-3 drivers]
-    end
-
-    subgraph Agent["agent/ (LangGraph)"]
-        G[compiled StateGraph]
-    end
-
-    subgraph RAG["rag_pipeline/"]
-        R[retriever<br/>doc_type filter + score floor]
-    end
-
-    OP --> P & T & H
-    WEB --> P & T & H
-    P --> ML
-    T --> G
-    G --> ML
-    G --> R --> PC[(Pinecone Serverless<br/>cosine)]
-    G <--> LLM[[OpenAI-compatible LLM<br/>OpenRouter / OpenAI / Gemini]]
-    R --> EMB[[Embedding model]]
-
-    subgraph Offline
-        SEED[scripts/seed_data] --> CSV[(telemetry CSV)]
-        CSV --> TRAIN[ml_pipeline/train<br/>GridSearchCV] --> MLF[(MLflow)]
-        TRAIN --> ART[(artifacts/model.joblib)]
-        FETCH[scripts/fetch_docs<br/>LONGi + Huawei PDFs] --> ING[rag_pipeline/ingest<br/>bookmark/heading PDF chunker] --> PC
-        EV[evals/run_evals] --> MLF
-    end
-    ART -.loaded at startup.-> ML
+flowchart TB
+    UI[Operator console<br/>web/] --> API[FastAPI<br/>api/]
+    API --> AG[Triage agent<br/>agent/ · LangGraph]
+    AG --> ML[Fault classifier + SHAP<br/>ml_pipeline/]
+    AG --> RAG[Retriever<br/>rag_pipeline/]
+    AG --> LLM[LLM]
+    RAG --> PC[(Pinecone<br/>LONGi + Huawei manuals)]
 ```
+
+`POST /triage` runs the whole agent; `POST /predict-fault` calls the classifier directly.
+Offline, `ml_pipeline/train` fits the classifier on simulated telemetry and
+`rag_pipeline/ingest` chunks the manufacturers' PDFs into Pinecone.
+
+The classifier is a `PVFeatureEngineer → StandardScaler → HistGradientBoosting` pipeline
+tuned with GridSearchCV and logged to MLflow; SHAP's TreeExplainer gives the top-3 drivers.
+The LLM is any OpenAI-compatible endpoint (OpenRouter, OpenAI, Gemini).
 
 ### The triage agent
 
